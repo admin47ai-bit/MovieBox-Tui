@@ -586,7 +586,65 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
         .filter(|k| available.contains(k))
         .unwrap_or(available[0]);
 
-    if let Err(err) = launch(kind, &url, subtitle_url.as_deref(), &headers, max_height).await {
+    // Same rule the terminal app uses: streams that need special headers (and every
+    // Android play with subtitles) go through a small local proxy that adds them,
+    // because Android players cannot send those headers themselves.
+    let is_android = kind == crate::player::PlayerKind::AndroidIntent;
+    let has_extra_headers = headers.iter().any(|(name, _)| {
+        !name.eq_ignore_ascii_case("referer") && !name.eq_ignore_ascii_case("user-agent")
+    });
+    let needs_proxy = crate::player::is_dash_url(&url)
+        || (kind == crate::player::PlayerKind::Vlc && has_extra_headers)
+        || (is_android && (!headers.is_empty() || subtitle_url.is_some()));
+    let mut effective_link = url.clone();
+    let mut effective_sub = subtitle_url.clone();
+    if needs_proxy {
+        let (link_c, headers_c) = (url.clone(), headers.clone());
+        let sidecar_sub = if is_android {
+            subtitle_url.clone()
+        } else {
+            None
+        };
+        let spawned = tokio::task::spawn_blocking(move || {
+            crate::proxy::spawn_sidecar(&link_c, &headers_c, sidecar_sub.as_deref(), max_height)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("join error: {e}")));
+        match spawned {
+            Ok((local_url, mut child)) => {
+                if is_android {
+                    effective_sub = subtitle_url
+                        .as_deref()
+                        .and_then(|remote| proxy_sub_url(&local_url, remote));
+                }
+                effective_link = local_url;
+                // Reap the helper when it exits on its own (it stops after 10 idle minutes).
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(err) => {
+                if matches!(
+                    kind,
+                    crate::player::PlayerKind::Mpv | crate::player::PlayerKind::Iina
+                ) {
+                    log::warn!("stream proxy failed ({err}); playing directly");
+                } else {
+                    return json_err(502, format!("The stream helper could not start: {err}"));
+                }
+            }
+        }
+    }
+
+    if let Err(err) = launch(
+        kind,
+        &effective_link,
+        effective_sub.as_deref(),
+        &headers,
+        max_height,
+    )
+    .await
+    {
         return json_err(502, err);
     }
 
@@ -602,6 +660,18 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
         history.save();
     }
     json_ok(json!({ "started": true, "player": kind.label() }))
+}
+
+fn proxy_sub_url(local_url: &str, remote_sub: &str) -> Option<String> {
+    let rest = local_url.strip_prefix("http://")?;
+    let mut parts = rest.split('/');
+    let (authority, token) = (parts.next()?, parts.next()?);
+    if authority.is_empty() || token.is_empty() {
+        return None;
+    }
+    let encoded =
+        percent_encoding::utf8_percent_encode(remote_sub, percent_encoding::NON_ALPHANUMERIC);
+    Some(format!("http://{authority}/{token}/sub/{encoded}"))
 }
 
 async fn launch(
@@ -699,6 +769,20 @@ mod tests {
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c").arg(script);
         cmd
+    }
+
+    #[test]
+    fn proxy_sub_url_uses_the_proxy_authority_and_token() {
+        let url = proxy_sub_url(
+            "http://127.0.0.1:5555/abc123/https/cdn.example/v.mp4",
+            "https://s.example/en.srt?x=1",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "http://127.0.0.1:5555/abc123/sub/https%3A%2F%2Fs%2Eexample%2Fen%2Esrt%3Fx%3D1"
+        );
+        assert!(proxy_sub_url("not-a-url", "x").is_none());
     }
 
     #[test]
