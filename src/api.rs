@@ -17,7 +17,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::favorites::{FavoriteItem, FavoritesManager};
 use crate::history::{HistoryManager, WatchHistoryItem};
-use crate::providers::{CatalogItem, MediaDetails, MediaType, ProviderKind, Release, SubtitleOption};
+use crate::providers::{
+    CatalogItem, MediaDetails, MediaType, ProviderKind, Release, SubtitleOption,
+};
 use crate::service::MovieBoxService;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -73,7 +75,10 @@ async fn handle(mut stream: TcpStream, state: Arc<ApiState>, port: u16) -> std::
         }
     };
     let allowed_hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
-    if !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&request.host)) {
+    if !allowed_hosts
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(&request.host))
+    {
         return write_reply(&mut stream, json_err(403, "Forbidden host")).await;
     }
     if request.method == "POST" && !request.has_ui_header {
@@ -250,10 +255,7 @@ fn catalog_json(item: &CatalogItem) -> Value {
 }
 
 fn param_usize(req: &Request, key: &str) -> usize {
-    req.query
-        .get(key)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+    req.query.get(key).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
 fn param_str<'a>(req: &'a Request, key: &str) -> &'a str {
@@ -544,7 +546,10 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
     let season = body.get("season").and_then(Value::as_u64).unwrap_or(0) as usize;
     let episode = body.get("episode").and_then(Value::as_u64).unwrap_or(0) as usize;
     let release_index = body.get("release").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let subtitle_index = body.get("subtitle").and_then(Value::as_u64).map(|v| v as usize);
+    let subtitle_index = body
+        .get("subtitle")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
     let player_key = body.get("player").and_then(Value::as_str).unwrap_or("");
 
     let releases = match cached_releases(state, id, season, episode).await {
@@ -581,9 +586,8 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
         .filter(|k| available.contains(k))
         .unwrap_or(available[0]);
 
-    let spawned = launch(kind, &url, subtitle_url.as_deref(), &headers, max_height);
-    if let Err(err) = spawned {
-        return json_err(502, format!("Could not start the player: {err}"));
+    if let Err(err) = launch(kind, &url, subtitle_url.as_deref(), &headers, max_height).await {
+        return json_err(502, err);
     }
 
     if let Ok(details) = cached_details(state, id).await {
@@ -600,38 +604,133 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
     json_ok(json!({ "started": true, "player": kind.label() }))
 }
 
-fn launch(
+async fn launch(
     kind: crate::player::PlayerKind,
     url: &str,
     subtitle: Option<&str>,
     headers: &[(String, String)],
     max_height: Option<u64>,
-) -> std::io::Result<()> {
-    let mut candidates: Vec<std::process::Command> = Vec::new();
-    if kind == crate::player::PlayerKind::AndroidIntent {
-        for (_, cmd) in crate::player::android_intent_commands(url, subtitle, headers) {
-            candidates.push(cmd);
-        }
-    } else {
-        candidates.push(crate::player::command(
-            kind, url, subtitle, headers, None, None, None, max_height,
-        ));
-    }
-    let mut last_err = std::io::Error::other("no launcher available");
-    for mut cmd in candidates {
+) -> Result<(), String> {
+    if kind != crate::player::PlayerKind::AndroidIntent {
+        let mut cmd =
+            crate::player::command(kind, url, subtitle, headers, None, None, None, max_height);
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         crate::player::configure_detached_process(&mut cmd);
-        match cmd.spawn() {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Ok(());
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
+
+    // Android: try each opener in turn and look at what it says, because a failed
+    // launch (for example "Could not connect to socket") still starts the process.
+    let mut last = String::from("no launcher available");
+    for (opener, mut cmd) in crate::player::android_intent_commands(url, subtitle, headers) {
+        let outcome = tokio::task::spawn_blocking(move || run_opener(&mut cmd))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(msg) => {
+                log::warn!("android opener {opener:?} failed: {msg}");
+                last = msg;
             }
-            Err(err) => last_err = err,
         }
     }
-    Err(last_err)
+    Err(explain_launch_error(&last))
+}
+
+fn run_opener(cmd: &mut std::process::Command) -> Result<(), String> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::player::configure_detached_process(cmd);
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Ok(out)) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lower = text.to_ascii_lowercase();
+            let bad_output = lower.contains("could not connect to socket")
+                || lower.contains("error:")
+                || lower.contains("exception");
+            if out.status.success() && !bad_output {
+                Ok(())
+            } else if text.trim().is_empty() {
+                Err(format!("exit status {}", out.status))
+            } else {
+                Err(text.trim().to_string())
+            }
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        // Still running after 10 seconds: the opener has handed off to the player.
+        Err(_) => Ok(()),
+    }
+}
+
+fn explain_launch_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("socket") || lower.contains("am.sock") {
+        "Termux's app-launch helper is not running. Fully close and reopen Termux (or update the Termux app), then try again.".to_string()
+    } else if lower.contains("unable to resolve intent") || lower.contains("no activity found") {
+        "No video player app can open this. Install MX Player or VLC and open it once, then try again.".to_string()
+    } else {
+        let short: String = raw.chars().take(200).collect();
+        format!("Android could not open the player: {short}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    #[test]
+    fn opener_success_when_output_is_clean() {
+        assert!(run_opener(&mut sh("echo 'Starting: Intent { act=VIEW }'")).is_ok());
+    }
+
+    #[test]
+    fn opener_fails_on_socket_error_even_with_exit_zero() {
+        let err = run_opener(&mut sh("echo 'Could not connect to socket' >&2")).unwrap_err();
+        assert!(err.contains("socket"));
+    }
+
+    #[test]
+    fn opener_fails_on_nonzero_exit() {
+        assert!(run_opener(&mut sh("exit 3")).is_err());
+    }
+
+    #[test]
+    fn opener_fails_on_unresolved_intent() {
+        let err = run_opener(&mut sh(
+            "echo 'Error: Activity not started, unable to resolve Intent' ; exit 0",
+        ))
+        .unwrap_err();
+        assert!(explain_launch_error(&err).contains("No video player"));
+    }
+
+    #[test]
+    fn socket_error_gets_a_friendly_message() {
+        assert!(
+            explain_launch_error("Could not connect to socket: No such file")
+                .contains("reopen Termux")
+        );
+    }
 }
