@@ -1,0 +1,54 @@
+name: Phone build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Build Android binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-linux-android
+          cache-prefix-key: "phone-build-android-aarch64"
+
+      - uses: ./.github/actions/setup-android-ndk
+
+      - name: Build
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}/=."
+        run: cargo build --release --locked --target aarch64-linux-android
+
+      - name: Validate Android ELF headers
+        run: |
+          BIN="target/aarch64-linux-android/release/moviebox-tui"
+          readelf -lW "$BIN" | grep -F "PHDR" || { echo "::error::Missing PT_PHDR"; exit 1; }
+          readelf -lW "$BIN" | grep -F "/system/bin/linker64" || { echo "::error::Missing Android PT_INTERP"; exit 1; }
+
+      - name: Package
+        run: |
+          STAGE_DIR=$(mktemp -d)
+          cp target/aarch64-linux-android/release/moviebox-tui "$STAGE_DIR/moviebox-phone"
+          chmod +x "$STAGE_DIR/moviebox-phone"
+          tar -C "$STAGE_DIR" -czf moviebox-phone-aarch64.tar.gz moviebox-phone
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete phone-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create phone-latest moviebox-phone-aarch64.tar.gz \
+            --prerelease \
+            --title "Phone build" \
+            --notes "Android (Termux) build with the phone web UI. Built from ${GITHUB_SHA}." \
+            --target "${GITHUB_SHA}"
