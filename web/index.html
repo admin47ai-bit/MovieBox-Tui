@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0E1014">
+<meta name="referrer" content="no-referrer">
+<title>MovieBox</title>
+<style>
+:root{--bg:#0E1014;--surface:#171A21;--surface2:#1F232C;--line:#2A2F3A;--text:#F2F0EA;--muted:#A3A9B5;--accent:#FFB547;--ink:#1A1204;--nav:#12151B;--danger:#FF8A80}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+body{min-height:100vh;min-height:100dvh}
+button{font:inherit;color:inherit;cursor:pointer}
+a{color:inherit;text-decoration:none}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+h1,h2,h3{margin:0;font-family:"Space Grotesk",Inter,system-ui,sans-serif}
+#app{max-width:720px;margin:0 auto;padding:16px 16px calc(92px + env(safe-area-inset-bottom))}
+.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+.brand{display:flex;align-items:center;gap:10px;font-family:"Space Grotesk",Inter,sans-serif;font-weight:700;font-size:20px}
+.logo{width:32px;height:32px;border-radius:9px;background:var(--accent);color:var(--ink);display:flex;align-items:center;justify-content:center}
+.search{width:100%;height:48px;border-radius:24px;border:1px solid var(--line);background:var(--surface);color:var(--text);padding:0 20px;font:inherit;font-size:16px}
+.search::placeholder{color:var(--muted)}
+.section{margin-top:24px}
+.sec-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px}
+.sec-head h2{font-size:18px}
+.row{display:flex;gap:12px;overflow-x:auto;padding-bottom:8px;scroll-snap-type:x proximity}
+.row .card{flex:0 0 120px;scroll-snap-align:start}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:14px}
+.card{display:flex;flex-direction:column;gap:8px;min-width:0}
+.poster{position:relative;aspect-ratio:2/3;border-radius:12px;overflow:hidden;background:var(--surface2)}
+.poster img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.card .t{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card .s{font-size:12px;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{min-width:56px;height:44px;padding:0 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface2);font-weight:600;font-size:14px}
+.chip[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--ink)}
+.pill{height:26px;padding:0 10px;border-radius:13px;background:var(--surface2);font-size:12px;font-weight:600;display:inline-flex;align-items:center}
+.btn{height:52px;padding:0 22px;border-radius:26px;border:1px solid var(--line);background:var(--surface2);font-weight:600;font-size:15px;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--ink);font-size:16px}
+.btn.icon{width:52px;padding:0}
+.btn[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--ink)}
+.back{width:44px;height:44px;border-radius:22px;border:0;background:var(--surface);display:flex;align-items:center;justify-content:center}
+.hero{display:flex;gap:16px;align-items:flex-end;margin:12px 0 16px}
+.hero .poster{flex:0 0 120px}
+.hero h1{font-size:26px;line-height:1.1}
+.meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.desc{color:#D5D8DF;font-size:15px;line-height:1.5;margin:12px 0}
+.actions{display:flex;gap:10px;margin:16px 0}
+.actions .primary{flex:1}
+.eps{display:flex;flex-direction:column;gap:6px;margin-top:12px}
+.ep{display:flex;align-items:center;gap:12px;min-height:56px;padding:6px 8px 6px 14px;border-radius:14px;background:var(--surface)}
+.ep .n{flex:1;min-width:0;font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ep button{width:44px;height:44px;border-radius:22px;border:0;background:var(--accent);color:var(--ink);display:flex;align-items:center;justify-content:center}
+.tabbar{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--nav);border-top:1px solid #232834;padding-bottom:env(safe-area-inset-bottom)}
+.tabbar a{flex:1;min-height:64px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font-size:11px;color:var(--muted)}
+.tabbar a[aria-current="page"]{color:var(--accent);font-weight:600}
+.empty,.err{padding:24px 8px;color:var(--muted);text-align:center;font-size:15px;line-height:1.5}
+.err{color:var(--danger)}
+.banner{margin:0 0 16px;padding:12px 14px;border-radius:12px;background:#2A2113;border:1px solid #5A4318;color:#FFD99A;font-size:14px;line-height:1.4}
+.backdrop{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;justify-content:center;z-index:10}
+.sheet{width:100%;max-width:720px;max-height:88vh;overflow-y:auto;background:var(--surface);border-radius:24px 24px 0 0;border-top:1px solid var(--line);padding:12px 16px calc(20px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:18px}
+.handle{align-self:center;width:40px;height:5px;border-radius:3px;background:#3A4050}
+.label{font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.04em;text-transform:uppercase;margin-bottom:10px}
+.rel{display:flex;flex-direction:column;gap:8px}
+.rel button{min-height:56px;padding:8px 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface2);text-align:left;display:flex;flex-direction:column;gap:2px}
+.rel button[aria-pressed="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.rel .a{font-weight:600;font-size:15px}
+.rel .b{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast{position:fixed;left:16px;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));max-width:480px;margin:0 auto;padding:14px 16px;border-radius:14px;background:#262B36;border:1px solid var(--line);font-size:15px;z-index:20}
+.toast.bad{border-color:#7A3A36;color:#FFC9C4}
+.skeleton{height:56px;border-radius:12px;background:var(--surface2)}
+@media (prefers-reduced-motion:no-preference){.skeleton{animation:pulse 1.4s ease-in-out infinite}@keyframes pulse{50%{opacity:.5}}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="live" class="toast" role="status" aria-live="polite" hidden></div>
+<script>
+"use strict";
+const app = document.getElementById("app");
+const live = document.getElementById("live");
+const S = { players: [], termux: false, query: "", sheet: null, favs: null };
+const GRADS = [["#5B3A8C","#1E1B3A"],["#C2410C","#3B1A0B"],["#0F766E","#0B2B33"],["#9D174D","#2A0E24"],["#1D4ED8","#0B1B3F"],["#4D7C0F","#16240A"]];
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2).toLowerCase(), v);
+    else el.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+function icon(path, size) {
+  const s = size || 22;
+  const wrap = document.createElement("span");
+  wrap.setAttribute("aria-hidden", "true");
+  wrap.style.display = "inline-flex";
+  wrap.insertAdjacentHTML("beforeend", '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + path + "</svg>");
+  return wrap;
+}
+const I = {
+  home: '<path d="M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+  heart: '<path d="M12 21s-7-4.6-9.3-9A5.4 5.4 0 0 1 12 6a5.4 5.4 0 0 1 9.3 6c-2.3 4.4-9.3 9-9.3 9z"/>',
+  back: '<path d="M15 5l-7 7 7 7"/>',
+  play: '<path d="M7 4.5v15l13-7.5z" fill="currentColor" stroke="none"/>'
+};
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-MovieBox-UI": "1" }, body: JSON.stringify(body) };
+  const res = await fetch(path, opt);
+  let json = {};
+  try { json = await res.json(); } catch (e) { /* ignore */ }
+  if (!res.ok) throw new Error(json.error || "Request failed (" + res.status + ")");
+  return json;
+}
+let toastTimer;
+function toast(msg, bad) {
+  live.textContent = msg;
+  live.className = "toast" + (bad ? " bad" : "");
+  live.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { live.hidden = true; }, bad ? 6000 : 3500);
+}
+function fmtSize(n) {
+  if (!n) return "";
+  const gb = n / 1073741824;
+  return gb >= 1 ? gb.toFixed(1) + " GB" : Math.round(n / 1048576) + " MB";
+}
+function qualityNum(q) { const m = /(\d{3,4})/.exec(q || ""); return m ? parseInt(m[1], 10) : (/4k/i.test(q || "") ? 2160 : 0); }
+function safeUrl(u) { return typeof u === "string" && /^https?:\/\//i.test(u) ? u : null; }
+function hash(s) { let x = 0; for (const c of String(s)) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x; }
+
+function posterBox(item) {
+  const g = GRADS[hash(item.title || item.id) % GRADS.length];
+  const box = h("div", { class: "poster", style: "background:linear-gradient(160deg," + g[0] + "," + g[1] + ")" });
+  const src = safeUrl(item.poster);
+  if (src) {
+    const img = h("img", { alt: "", loading: "lazy", referrerpolicy: "no-referrer", src: src });
+    img.addEventListener("error", () => img.remove());
+    box.append(img);
+  }
+  return box;
+}
+function card(item) {
+  const sub = [item.type === "series" ? "Series" : "Movie", item.year].filter(Boolean).join(" · ");
+  return h("a", { class: "card", href: "#/title/" + encodeURIComponent(item.id) },
+    posterBox(item), h("span", { class: "t" }, item.title), h("span", { class: "s" }, sub));
+}
+function recentCard(item) {
+  const sub = item.type === "series" && item.season ? "S" + item.season + " · E" + item.episode : "Movie";
+  const href = "#/title/" + encodeURIComponent(item.id) + (item.type === "series" ? "?s=" + item.season + "&e=" + item.episode : "");
+  return h("a", { class: "card", href: href }, posterBox(item), h("span", { class: "t" }, item.title), h("span", { class: "s" }, sub));
+}
+function section(title, nodes, asGrid) {
+  if (!nodes.length) return null;
+  return h("section", { class: "section" }, h("div", { class: "sec-head" }, h("h2", null, title)), h("div", { class: asGrid ? "grid" : "row" }, nodes));
+}
+function topBar() {
+  return h("div", { class: "top" }, h("div", { class: "brand" }, h("div", { class: "logo" }, icon(I.play, 16)), "MovieBox"));
+}
+function tabBar(active) {
+  const tab = (key, href, label, path) => h("a", { href: href, "aria-current": active === key ? "page" : null }, icon(path), label);
+  return h("nav", { class: "tabbar", "aria-label": "Main" }, tab("home", "#/", "Home", I.home), tab("search", "#/search", "Search", I.search), tab("favs", "#/favs", "Favorites", I.heart));
+}
+function mount(active, ...kids) {
+  app.replaceChildren(...kids.flat().filter(Boolean), tabBar(active));
+  window.scrollTo(0, 0);
+}
+function playerBanner() {
+  if (S.players.length) return null;
+  return h("div", { class: "banner", role: "note" }, "No video player found. In Termux, run: pkg install termux-tools termux-am, then reload this page.");
+}
+
+// ---------- screens ----------
+let token = 0;
+async function viewHome() {
+  const my = ++token;
+  mount("home", topBar(), playerBanner(), h("a", { href: "#/search" }, h("div", { class: "search", style: "display:flex;align-items:center;color:var(--muted)" }, "Search movies and series")), h("div", { class: "empty" }, "Loading…"));
+  const [recent, home, favs] = await Promise.allSettled([api("/api/recent"), api("/api/home"), api("/api/favorites")]);
+  if (my !== token) return;
+  const parts = [];
+  if (recent.status === "fulfilled") parts.push(section("Continue watching", recent.value.items.map(recentCard)));
+  if (home.status === "fulfilled") parts.push(section("Trending", home.value.items.map(card)));
+  else parts.push(h("div", { class: "err" }, "Could not load Trending: " + home.reason.message, h("div", null, h("button", { class: "btn", style: "margin-top:12px", onclick: viewHome }, "Try again"))));
+  if (favs.status === "fulfilled") parts.push(section("Favorites", favs.value.items.map(card)));
+  mount("home", topBar(), playerBanner(), h("a", { href: "#/search" }, h("div", { class: "search", style: "display:flex;align-items:center;color:var(--muted)" }, "Search movies and series")), parts);
+}
+
+async function viewSearch() {
+  const my = ++token;
+  const results = h("div", { class: "section" });
+  const input = h("input", { class: "search", type: "search", placeholder: "Search movies and series", "aria-label": "Search", value: S.query, autocomplete: "off", enterkeyhint: "search" });
+  let timer;
+  async function run() {
+    const q = input.value.trim();
+    S.query = input.value;
+    if (!q) { results.replaceChildren(h("div", { class: "empty" }, "Type a title to search.")); return; }
+    results.replaceChildren(h("div", { class: "empty" }, "Searching…"));
+    try {
+      const data = await api("/api/search?q=" + encodeURIComponent(q));
+      if (my !== token || input.value.trim() !== q) return;
+      results.replaceChildren(data.items.length ? h("div", { class: "grid" }, data.items.map(card)) : h("div", { class: "empty" }, "No results for “" + q + "”."));
+    } catch (e) {
+      if (my === token) results.replaceChildren(h("div", { class: "err" }, e.message));
+    }
+  }
+  input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(run, 400); });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(timer); run(); input.blur(); } });
+  mount("search", topBar(), playerBanner(), input, results);
+  input.focus();
+  run();
+}
+
+async function viewFavs() {
+  const my = ++token;
+  mount("favs", topBar(), h("div", { class: "empty" }, "Loading…"));
+  try {
+    const data = await api("/api/favorites");
+    if (my !== token) return;
+    mount("favs", topBar(), h("h2", { style: "font-size:22px;margin-bottom:14px" }, "Favorites"),
+      data.items.length ? h("div", { class: "grid" }, data.items.map(card)) : h("div", { class: "empty" }, "Nothing here yet. Open a title and tap the heart."));
+  } catch (e) { if (my === token) mount("favs", topBar(), h("div", { class: "err" }, e.message)); }
+}
+
+async function viewTitle(id, qs) {
+  const my = ++token;
+  mount("", h("button", { class: "back", "aria-label": "Back", onclick: () => history.back() }, icon(I.back, 20)), h("div", { class: "empty" }, "Loading…"));
+  let d;
+  try { d = await api("/api/details?id=" + encodeURIComponent(id)); }
+  catch (e) { if (my === token) mount("", h("button", { class: "back", "aria-label": "Back", onclick: () => history.back() }, icon(I.back, 20)), h("div", { class: "err" }, e.message)); return; }
+  if (my !== token) return;
+  let season = parseInt(qs.get("s") || "", 10) || (d.seasons[0] ? d.seasons[0].number : 0);
+  const startEpisode = parseInt(qs.get("e") || "", 10) || 0;
+  let fav = !!d.favorite;
+
+  const favBtn = h("button", { class: "btn icon", "aria-label": "Favorite", "aria-pressed": String(fav) }, icon(I.heart, 22));
+  favBtn.addEventListener("click", async () => {
+    try { const r = await api("/api/favorites/toggle", { id: d.id }); fav = r.favorite; favBtn.setAttribute("aria-pressed", String(fav)); toast(fav ? "Added to favorites" : "Removed from favorites"); }
+    catch (e) { toast(e.message, true); }
+  });
+
+  const meta = h("div", { class: "meta" }, [d.type === "series" ? "Series" : "Movie", d.year, d.duration, d.rating ? "IMDb " + d.rating : null].concat(d.genres.slice(0, 3)).filter(Boolean).map((t) => h("span", { class: "pill" }, t)));
+  const hero = h("div", { class: "hero" }, posterBox({ id: d.id, title: d.title, poster: d.poster }), h("div", null, h("h1", null, d.title), meta));
+  const body = h("div");
+
+  function drawBody() {
+    body.replaceChildren();
+    if (d.type !== "series") {
+      body.append(h("div", { class: "actions" },
+        h("button", { class: "btn primary", onclick: () => openSheet(d, 0, 0) }, icon(I.play, 16), "Play"), favBtn));
+      return;
+    }
+    body.append(h("div", { class: "actions" },
+      h("button", { class: "btn primary", onclick: () => openSheet(d, season, startEpisode || firstEp(season)) }, icon(I.play, 16), startEpisode ? "Resume S" + season + " · E" + startEpisode : "Play"), favBtn));
+    if (d.seasons.length > 1) {
+      body.append(h("div", { class: "chips", role: "group", "aria-label": "Season" }, d.seasons.map((s) =>
+        h("button", { class: "chip", "aria-pressed": String(s.number === season), onclick: () => { season = s.number; drawBody(); } }, "Season " + s.number))));
+    }
+    const cur = d.seasons.find((s) => s.number === season);
+    let eps = cur && cur.episodes.length ? cur.episodes : Array.from({ length: 12 }, (_, i) => ({ number: i + 1, title: null }));
+    body.append(h("div", { class: "eps" }, eps.map((e) =>
+      h("div", { class: "ep" }, h("span", { class: "n" }, "Episode " + e.number + (e.title ? " · " + e.title : "")),
+        h("button", { "aria-label": "Play episode " + e.number, onclick: () => openSheet(d, season, e.number) }, icon(I.play, 16))))));
+  }
+  function firstEp(sn) { const s = d.seasons.find((x) => x.number === sn); return s && s.episodes[0] ? s.episodes[0].number : 1; }
+  drawBody();
+  mount("", h("button", { class: "back", "aria-label": "Back", onclick: () => history.back() }, icon(I.back, 20)), hero,
+    d.tagline ? h("p", { class: "desc", style: "font-weight:600" }, d.tagline) : null,
+    d.description ? h("p", { class: "desc" }, d.description) : null, body);
+}
+
+// ---------- play options sheet ----------
+async function openSheet(d, season, episode) {
+  const st = { rel: [], sel: 0, subs: [], sub: null, player: S.players[0] ? S.players[0].key : "" };
+  const body = h("div", { style: "display:flex;flex-direction:column;gap:18px" });
+  const backdrop = h("div", { class: "backdrop" });
+  const title = season || episode ? d.title + " · S" + season + " E" + episode : d.title;
+  const sheet = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": "Play options" },
+    h("div", { class: "handle" }), h("h2", { style: "font-size:20px" }, "Play options"), h("div", { style: "color:var(--muted);font-size:14px;margin-top:-10px" }, title), body);
+  backdrop.append(sheet);
+  const close = () => { backdrop.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
+  document.body.append(backdrop);
+
+  function draw() {
+    body.replaceChildren();
+    const playable = st.rel.filter((r) => r.playable);
+    body.append(h("div", null, h("div", { class: "label" }, "Quality"),
+      h("div", { class: "rel" }, st.rel.map((r, i) =>
+        h("button", { "aria-pressed": String(i === st.sel), disabled: r.playable ? null : true, onclick: () => { st.sel = i; draw(); } },
+          h("span", { class: "a" }, [r.quality || "Unknown", r.language, fmtSize(r.size)].filter(Boolean).join(" · ")),
+          h("span", { class: "b" }, r.name))))));
+    if (st.subs.length) {
+      body.append(h("div", null, h("div", { class: "label" }, "Subtitles"),
+        h("div", { class: "chips" }, [h("button", { class: "chip", "aria-pressed": String(st.sub === null), onclick: () => { st.sub = null; draw(); } }, "Off")]
+          .concat(st.subs.map((s) => h("button", { class: "chip", "aria-pressed": String(st.sub === s.index), onclick: () => { st.sub = s.index; draw(); } }, s.name))))));
+    }
+    if (S.players.length > 1) {
+      body.append(h("div", null, h("div", { class: "label" }, "Play with"),
+        h("div", { class: "chips" }, S.players.map((p) => h("button", { class: "chip", "aria-pressed": String(st.player === p.key), onclick: () => { st.player = p.key; draw(); } }, p.label)))));
+    }
+    const go = h("button", { class: "btn primary", style: "width:100%", disabled: playable.length ? null : true }, icon(I.play, 16), "Play");
+    go.addEventListener("click", async () => {
+      go.disabled = true;
+      try {
+        const r = await api("/api/play", { id: d.id, season: season, episode: episode, release: st.rel[st.sel].index, subtitle: st.sub, player: st.player });
+        toast("Opening in " + r.player + "…");
+        close();
+      } catch (e) { toast(e.message, true); go.disabled = false; }
+    });
+    body.append(go);
+  }
+
+  body.append(h("div", { class: "skeleton" }), h("div", { class: "skeleton" }));
+  try {
+    const data = await api("/api/streams?id=" + encodeURIComponent(d.id) + "&season=" + season + "&episode=" + episode);
+    st.rel = data.releases;
+    if (!st.rel.length) { body.replaceChildren(h("div", { class: "empty" }, "No streams found for this title.")); return; }
+    let best = -1, bestQ = -1;
+    st.rel.forEach((r, i) => { if (r.playable && qualityNum(r.quality) > bestQ) { best = i; bestQ = qualityNum(r.quality); } });
+    st.sel = best >= 0 ? best : 0;
+    draw();
+    api("/api/subtitles?id=" + encodeURIComponent(d.id) + "&season=" + season + "&episode=" + episode + "&release=" + st.rel[st.sel].index)
+      .then((r) => { st.subs = r.subtitles; const en = st.subs.find((s) => /english/i.test(s.name)); if (en) st.sub = en.index; draw(); })
+      .catch(() => {});
+  } catch (e) { body.replaceChildren(h("div", { class: "err" }, e.message)); }
+}
+
+// ---------- router ----------
+function route() {
+  const hash = location.hash.replace(/^#/, "") || "/";
+  const [path, query] = hash.split("?");
+  const qs = new URLSearchParams(query || "");
+  document.querySelectorAll(".backdrop").forEach((n) => n.remove());
+  if (path === "/search") return viewSearch();
+  if (path === "/favs") return viewFavs();
+  if (path.startsWith("/title/")) return viewTitle(decodeURIComponent(path.slice(7)), qs);
+  return viewHome();
+}
+window.addEventListener("hashchange", route);
+(async function start() {
+  try { const hl = await api("/api/health"); S.players = hl.players; S.termux = hl.termux; } catch (e) { /* shown as errors on screens */ }
+  route();
+})();
+</script>
+</body>
+</html>

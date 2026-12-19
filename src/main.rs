@@ -118,6 +118,9 @@ enum Cli {
         sub_url: Option<String>,
         max_height: Option<u64>,
     },
+    Serve {
+        port: u16,
+    },
     Run,
 }
 
@@ -174,6 +177,23 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 }
                 return Ok(Cli::Uninstall { purge, yes });
             }
+            "serve" => {
+                let mut port: u16 = 8787;
+                let mut rest = args[i + 1..].iter();
+                while let Some(arg) = rest.next() {
+                    match arg.as_str() {
+                        "--port" | "-p" => {
+                            port = rest
+                                .next()
+                                .and_then(|v| v.parse::<u16>().ok())
+                                .filter(|&p| p > 0)
+                                .ok_or_else(|| "--port requires a number (1-65535)".to_string())?;
+                        }
+                        other => return Err(format!("unexpected argument: {other}")),
+                    }
+                }
+                return Ok(Cli::Serve { port });
+            }
             "-v" | "-V" | "--version" => {
                 if let Some(extra) = args.get(i + 1) {
                     return Err(format!("unexpected argument: {extra}"));
@@ -187,7 +207,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
 }
 
 const USAGE_HINT: &str =
-    "Usage: moviebox-tui [--help|--version|--doctor|update|uninstall [--purge] [--yes]]";
+    "Usage: moviebox-tui [--help|--version|--doctor|update|serve [--port N]|uninstall [--purge] [--yes]]";
 
 async fn run_update() -> bool {
     use std::io::Write as _;
@@ -496,6 +516,14 @@ async fn main() -> std::io::Result<()> {
             moviebox_tui::proxy::run_sidecar(target_url, sub_url, max_height).await;
             return Ok(());
         }
+        Ok(Cli::Serve { port }) => {
+            moviebox_tui::logging::init();
+            if let Err(e) = moviebox_tui::api::serve(port).await {
+                eprintln!("error: could not start the phone server on port {port}: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Ok(Cli::Help) => {
             println!("moviebox-tui {}", env!("CARGO_PKG_VERSION"));
             println!("A terminal client for finding and streaming movies, TV shows, and anime.\n");
@@ -504,6 +532,7 @@ async fn main() -> std::io::Result<()> {
             println!("    moviebox-tui <COMMAND>\n");
             println!("COMMANDS:");
             println!("    update             Check for, download, and install the latest release");
+            println!("    serve [--port N]   Start the touch web UI for phones (default port 8787)");
             println!("    uninstall          Remove this binary [--purge] [--yes]\n");
             println!("OPTIONS:");
             println!("    -h, --help           Print help information");
@@ -641,5 +670,15 @@ mod tests {
             })
         ));
         assert!(parse_cli(&args(&["uninstall", "--bogus"])).is_err());
+        assert!(matches!(
+            parse_cli(&args(&["serve"])),
+            Ok(Cli::Serve { port: 8787 })
+        ));
+        assert!(matches!(
+            parse_cli(&args(&["serve", "--port", "9000"])),
+            Ok(Cli::Serve { port: 9000 })
+        ));
+        assert!(parse_cli(&args(&["serve", "--port"])).is_err());
+        assert!(parse_cli(&args(&["serve", "--bogus"])).is_err());
     }
 }
