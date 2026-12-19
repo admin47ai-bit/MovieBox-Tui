@@ -46,13 +46,20 @@ fn fallback_config() -> ResolverConfig {
 }
 
 fn build_resolver() -> TokioResolver {
-    let mut builder = match TokioResolver::builder_tokio() {
-        Ok(builder) => builder,
-        Err(e) => {
-            log::warn!(
-                "system DNS resolver failed ({e}); falling back to public DNS (Cloudflare/Google/Quad9)"
-            );
-            TokioResolver::builder_with_config(fallback_config(), Default::default())
+    // On Android, hickory's system config reads DNS servers through JNI and needs an
+    // Android app context. A plain Termux process has none, so it panics ("android
+    // context was not initialized"). Use the public fallback servers there instead.
+    let mut builder = if cfg!(target_os = "android") {
+        TokioResolver::builder_with_config(fallback_config(), Default::default())
+    } else {
+        match TokioResolver::builder_tokio() {
+            Ok(builder) => builder,
+            Err(e) => {
+                log::warn!(
+                    "system DNS resolver failed ({e}); falling back to public DNS (Cloudflare/Google/Quad9)"
+                );
+                TokioResolver::builder_with_config(fallback_config(), Default::default())
+            }
         }
     };
     builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
