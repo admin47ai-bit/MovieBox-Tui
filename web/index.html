@@ -84,7 +84,10 @@ h1,h2,h3{margin:0;font-family:"Space Grotesk",Inter,system-ui,sans-serif}
 "use strict";
 const app = document.getElementById("app");
 const live = document.getElementById("live");
-const S = { players: [], termux: false, query: "", sheet: null, favs: null };
+const S = { players: [], termux: false, query: "", sheet: null, favs: null, source: "moviebox" };
+let SOURCES = [{ key: "moviebox", label: "MovieBox" }, { key: "4khdhub", label: "4KHDHub" }];
+function pq(p) { return p && p !== "moviebox" ? "provider=" + encodeURIComponent(p) : ""; }
+function tq(p, extra) { const a = [pq(p), extra].filter(Boolean).join("&"); return a ? "?" + a : ""; }
 const GRADS = [["#5B3A8C","#1E1B3A"],["#C2410C","#3B1A0B"],["#0F766E","#0B2B33"],["#9D174D","#2A0E24"],["#1D4ED8","#0B1B3F"],["#4D7C0F","#16240A"]];
 
 function h(tag, props, ...kids) {
@@ -155,12 +158,12 @@ function posterBox(item) {
 }
 function card(item) {
   const sub = [item.type === "series" ? "Series" : "Movie", item.year].filter(Boolean).join(" · ");
-  return h("a", { class: "card", href: "#/title/" + encodeURIComponent(item.id) },
+  return h("a", { class: "card", href: "#/title/" + encodeURIComponent(item.id) + tq(item.provider) },
     posterBox(item), h("span", { class: "t" }, item.title), h("span", { class: "s" }, sub));
 }
 function recentCard(item) {
   const sub = item.type === "series" && item.season ? "S" + item.season + " · E" + item.episode : "Movie";
-  const href = "#/title/" + encodeURIComponent(item.id) + (item.type === "series" ? "?s=" + item.season + "&e=" + item.episode : "");
+  const href = "#/title/" + encodeURIComponent(item.id) + tq(item.provider, item.type === "series" ? "s=" + item.season + "&e=" + item.episode : "");
   return h("a", { class: "card", href: href }, posterBox(item), h("span", { class: "t" }, item.title), h("span", { class: "s" }, sub));
 }
 function section(title, nodes, asGrid) {
@@ -203,13 +206,17 @@ async function viewSearch() {
   const results = h("div", { class: "section" });
   const input = h("input", { class: "search", type: "search", placeholder: "Search movies and series", "aria-label": "Search", value: S.query, autocomplete: "off", enterkeyhint: "search" });
   let timer;
+  const srcRow = h("div", { class: "chips", role: "group", "aria-label": "Source", style: "margin-bottom:14px" });
+  function drawSrc() {
+    srcRow.replaceChildren(...SOURCES.map((x) => h("button", { class: "chip", "aria-pressed": String(S.source === x.key), onclick: () => { S.source = x.key; drawSrc(); run(); } }, x.label)));
+  }
   async function run() {
     const q = input.value.trim();
     S.query = input.value;
     if (!q) { results.replaceChildren(h("div", { class: "empty" }, "Type a title to search.")); return; }
-    results.replaceChildren(h("div", { class: "empty" }, "Searching…"));
+    results.replaceChildren(h("div", { class: "empty" }, "Searching " + (SOURCES.find((x) => x.key === S.source) || { label: "" }).label + "…"));
     try {
-      const data = await api("/api/search?q=" + encodeURIComponent(q));
+      const data = await api("/api/search?q=" + encodeURIComponent(q) + (pq(S.source) ? "&" + pq(S.source) : ""));
       if (my !== token || input.value.trim() !== q) return;
       results.replaceChildren(data.items.length ? h("div", { class: "grid" }, data.items.map(card)) : h("div", { class: "empty" }, "No results for “" + q + "”."));
     } catch (e) {
@@ -218,7 +225,8 @@ async function viewSearch() {
   }
   input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(run, 400); });
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(timer); run(); input.blur(); } });
-  mount("search", topBar(), playerBanner(), input, results);
+  drawSrc();
+  mount("search", topBar(), playerBanner(), input, srcRow, results);
   input.focus();
   run();
 }
@@ -235,10 +243,11 @@ async function viewFavs() {
 }
 
 async function viewTitle(id, qs) {
+  const provider = qs.get("provider") || "moviebox";
   const my = ++token;
   mount("", h("button", { class: "back", "aria-label": "Back", onclick: () => history.back() }, icon(I.back, 20)), h("div", { class: "empty" }, "Loading…"));
   let d;
-  try { d = await api("/api/details?id=" + encodeURIComponent(id)); }
+  try { d = await api("/api/details?id=" + encodeURIComponent(id) + (pq(provider) ? "&" + pq(provider) : "")); }
   catch (e) { if (my === token) mount("", h("button", { class: "back", "aria-label": "Back", onclick: () => history.back() }, icon(I.back, 20)), h("div", { class: "err" }, e.message)); return; }
   if (my !== token) return;
   let season = parseInt(qs.get("s") || "", 10) || (d.seasons[0] ? d.seasons[0].number : 0);
@@ -247,7 +256,7 @@ async function viewTitle(id, qs) {
 
   const favBtn = h("button", { class: "btn icon", "aria-label": "Favorite", "aria-pressed": String(fav) }, icon(I.heart, 22));
   favBtn.addEventListener("click", async () => {
-    try { const r = await api("/api/favorites/toggle", { id: d.id }); fav = r.favorite; favBtn.setAttribute("aria-pressed", String(fav)); toast(fav ? "Added to favorites" : "Removed from favorites"); }
+    try { const r = await api("/api/favorites/toggle", { id: d.id, provider: provider }); fav = r.favorite; favBtn.setAttribute("aria-pressed", String(fav)); toast(fav ? "Added to favorites" : "Removed from favorites"); }
     catch (e) { toast(e.message, true); }
   });
 
@@ -283,6 +292,8 @@ async function viewTitle(id, qs) {
 
 // ---------- play options sheet ----------
 async function openSheet(d, season, episode) {
+  const prov = d.provider || "moviebox";
+  const pp = pq(prov) ? "&" + pq(prov) : "";
   const st = { subject: d.id, rel: [], r: 0, m: 0, subs: [], sub: null, player: S.players[0] ? S.players[0].key : "" };
   const dubs = [];
   for (const x of d.dubs || []) if (x.id && !dubs.some((y) => y.id === x.id)) dubs.push({ id: x.id, name: x.label || x.language || "Language" });
@@ -299,7 +310,7 @@ async function openSheet(d, season, episode) {
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
   document.body.append(backdrop);
 
-  function serverName(m, i) { return "Server " + (i + 1) + (m.label && m.label !== "Direct" ? " · " + m.label : ""); }
+  function serverName(m, i) { return "Server " + (i + 1) + (m.label && m.label !== "Direct" ? " \u00b7 " + m.label : ""); }
 
   function draw() {
     body.replaceChildren();
@@ -341,7 +352,7 @@ async function openSheet(d, season, episode) {
     go.addEventListener("click", async () => {
       go.disabled = true;
       try {
-        const r = await api("/api/play", { id: st.subject, season: season, episode: episode, release: cur.index, mirror: st.m, subtitle: st.sub, player: st.player });
+        const r = await api("/api/play", { id: st.subject, season: season, episode: episode, release: cur.index, mirror: st.m, subtitle: st.sub, player: st.player, provider: prov });
         toast("Opening in " + r.player + "…");
         close();
       } catch (e) { toast(e.message, true); go.disabled = false; }
@@ -354,7 +365,7 @@ async function openSheet(d, season, episode) {
     body.replaceChildren(h("div", { class: "skeleton" }), h("div", { class: "skeleton" }));
     const subject = st.subject;
     try {
-      const data = await api("/api/streams?id=" + encodeURIComponent(subject) + "&season=" + season + "&episode=" + episode);
+      const data = await api("/api/streams?id=" + encodeURIComponent(subject) + "&season=" + season + "&episode=" + episode + pp);
       if (subject !== st.subject) return;
       st.rel = data.releases;
       if (!st.rel.length) { body.replaceChildren(h("div", { class: "empty" }, "No streams found for this title.")); return; }
@@ -362,7 +373,7 @@ async function openSheet(d, season, episode) {
       st.rel.forEach((r, i) => { if (r.playable && qualityNum(r.quality) > bestQ) { best = i; bestQ = qualityNum(r.quality); } });
       st.r = best >= 0 ? best : 0;
       draw();
-      api("/api/subtitles?id=" + encodeURIComponent(subject) + "&season=" + season + "&episode=" + episode + "&release=" + st.rel[st.r].index)
+      api("/api/subtitles?id=" + encodeURIComponent(subject) + "&season=" + season + "&episode=" + episode + "&release=" + st.rel[st.r].index + pp)
         .then((r) => { if (subject !== st.subject) return; st.subs = r.subtitles; const en = st.subs.find((s) => /english/i.test(s.name)); if (en) st.sub = en.index; draw(); })
         .catch(() => {});
     } catch (e) { if (subject === st.subject) body.replaceChildren(h("div", { class: "err" }, e.message)); }
@@ -383,7 +394,7 @@ function route() {
 }
 window.addEventListener("hashchange", route);
 (async function start() {
-  try { const hl = await api("/api/health"); S.players = hl.players; S.termux = hl.termux; } catch (e) { /* shown as errors on screens */ }
+  try { const hl = await api("/api/health"); S.players = hl.players; S.termux = hl.termux; if (hl.sources && hl.sources.length) SOURCES = hl.sources; } catch (e) { /* shown as errors on screens */ }
   route();
 })();
 </script>
