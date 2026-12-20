@@ -246,6 +246,7 @@ fn media_kind(media_type: MediaType) -> &'static str {
 fn catalog_json(item: &CatalogItem) -> Value {
     json!({
         "id": item.id.value,
+        "provider": item.id.provider.cache_key(),
         "title": clean_title(&item.title),
         "type": media_kind(item.media_type),
         "year": item.year,
