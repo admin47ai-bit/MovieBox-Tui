@@ -79,6 +79,14 @@ h1,h2,h3{margin:0;font-family:"Space Grotesk",Inter,system-ui,sans-serif}
 .rel .b{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .toast{position:fixed;left:16px;right:16px;bottom:calc(92px + env(safe-area-inset-bottom));max-width:480px;margin:0 auto;padding:14px 16px;border-radius:18px;background:var(--glass-strong);border:1px solid var(--line);box-shadow:0 10px 30px rgba(0,0,0,.45);font-size:15px;z-index:20}
 .toast.bad{border-color:rgba(255,120,110,.55);color:#FFD0CB}
+.dlcard{padding:14px 16px;border-radius:18px;background:var(--glass);border:1px solid var(--line);box-shadow:inset 0 1px 0 rgba(255,255,255,.08);display:flex;flex-direction:column;gap:10px}
+.dlcard .tt{font-weight:600;font-size:15px;overflow-wrap:anywhere}
+.dlcard .ss{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.bar{height:8px;border-radius:4px;background:rgba(255,255,255,.12);overflow:hidden}
+.bar>i{display:block;height:100%;width:0;border-radius:4px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .4s}
+.dlcard .acts{display:flex;gap:8px}
+.dlcard .acts .btn{height:40px;padding:0 16px;font-size:14px}
+.dlcard.bad .ss.e{color:var(--danger)}
 .skeleton{height:56px;border-radius:16px;background:var(--glass)}
 @media (prefers-reduced-motion:no-preference){.skeleton{animation:pulse 1.4s ease-in-out infinite}@keyframes pulse{50%{opacity:.5}}}
 @media (prefers-reduced-motion:reduce){.card{transition:none}}
@@ -128,7 +136,8 @@ const I = {
   search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
   heart: '<path d="M12 21s-7-4.6-9.3-9A5.4 5.4 0 0 1 12 6a5.4 5.4 0 0 1 9.3 6c-2.3 4.4-9.3 9-9.3 9z"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
-  play: '<path d="M7 4.5v15l13-7.5z" fill="currentColor" stroke="none"/>'
+  play: '<path d="M7 4.5v15l13-7.5z" fill="currentColor" stroke="none"/>',
+  dl: '<path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/>'
 };
 
 const gcache = new Map();
@@ -194,7 +203,7 @@ function topBar() {
 }
 function tabBar(active) {
   const tab = (key, href, label, path) => h("a", { href: href, "aria-current": active === key ? "page" : null }, icon(path), label);
-  return h("nav", { class: "tabbar", "aria-label": "Main" }, tab("home", "#/", "Home", I.home), tab("search", "#/search", "Search", I.search), tab("favs", "#/favs", "Favorites", I.heart));
+  return h("nav", { class: "tabbar", "aria-label": "Main" }, tab("home", "#/", "Home", I.home), tab("search", "#/search", "Search", I.search), tab("favs", "#/favs", "Favorites", I.heart), tab("downloads", "#/downloads", "Downloads", I.dl));
 }
 function mount(active, ...kids) {
   app.replaceChildren(...kids.flat().filter(Boolean), tabBar(active));
@@ -248,6 +257,60 @@ async function viewSearch() {
   mount("search", topBar(), playerBanner(), input, srcRow, results);
   input.focus();
   run();
+}
+
+function fmtMB(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(2) + " GB" : (n / 1048576).toFixed(0) + " MB"; }
+async function viewDownloads() {
+  const my = ++token;
+  const list = h("div", { style: "display:flex;flex-direction:column;gap:12px" });
+  mount("downloads", topBar(), h("h2", { style: "font-size:22px;margin-bottom:14px" }, "Downloads"), list);
+  const cards = new Map();
+  function act(id, action) { api("/api/downloads/action", { id: id, action: action }).then(refresh, (e) => toast(e.message, true)); }
+  function build(it) {
+    const tt = h("div", { class: "tt" }), ss = h("div", { class: "ss" }), er = h("div", { class: "ss e" }), fill = h("i"), bar = h("div", { class: "bar" }, fill), acts = h("div", { class: "acts" });
+    const el = h("div", { class: "dlcard" }, tt, bar, ss, er, acts);
+    const c = { el: el, tt: tt, ss: ss, er: er, fill: fill, bar: bar, acts: acts, status: null };
+    cards.set(it.id, c);
+    list.append(el);
+    return c;
+  }
+  function paint(it) {
+    const c = cards.get(it.id) || build(it);
+    c.tt.textContent = it.title + (it.label ? " · " + it.label : "");
+    const pct = it.total ? Math.min(100, Math.round(it.downloaded / it.total * 100)) : (it.status === "done" ? 100 : 0);
+    c.fill.style.width = pct + "%";
+    c.bar.hidden = it.status === "done";
+    let line = "";
+    if (it.status === "preparing") line = "Preparing…";
+    else if (it.status === "downloading") line = fmtMB(it.downloaded) + (it.total ? " of " + fmtMB(it.total) + " · " + pct + "%" : "") + (it.speed > 0 ? " · " + (it.speed / 1048576).toFixed(1) + " MB/s" : "");
+    else if (it.status === "paused") line = "Paused at " + fmtMB(it.downloaded);
+    else if (it.status === "done") line = "Saved: " + (it.path || "Downloads folder");
+    else line = "Stopped";
+    c.ss.textContent = line;
+    c.er.textContent = it.status === "failed" && it.error ? it.error : "";
+    c.er.hidden = !c.er.textContent;
+    if (c.status !== it.status) {
+      c.status = it.status;
+      c.acts.replaceChildren();
+      if (it.status === "preparing" || it.status === "downloading") c.acts.append(h("button", { class: "btn", onclick: () => act(it.id, "pause") }, "Pause"));
+      if (it.status === "paused" || it.status === "failed") c.acts.append(h("button", { class: "btn primary", onclick: () => act(it.id, "resume") }, "Resume"));
+      c.acts.append(h("button", { class: "btn", onclick: () => act(it.id, "remove") }, it.status === "done" ? "Clear" : "Remove"));
+    }
+  }
+  async function refresh() {
+    if (my !== token) return;
+    try {
+      const data = await apiRaw("/api/downloads");
+      if (my !== token) return;
+      const ids = new Set(data.items.map((i) => i.id));
+      for (const [id, c] of cards) if (!ids.has(id)) { c.el.remove(); cards.delete(id); }
+      data.items.forEach(paint);
+      const note = list.querySelector(".empty");
+      if (!data.items.length && !note) list.append(h("div", { class: "empty" }, "No downloads yet. Open a title, tap Play, then Download."));
+      if (data.items.length && note) note.remove();
+    } catch (e) { /* keep polling */ }
+  }
+  (async function loop() { await refresh(); if (my === token) setTimeout(loop, 1500); })();
 }
 
 async function viewFavs() {
@@ -376,7 +439,16 @@ async function openSheet(d, season, episode) {
         close();
       } catch (e) { toast(e.message, true); go.disabled = false; }
     });
-    body.append(go);
+    const dl = h("button", { class: "btn", style: "width:100%", disabled: ok ? null : true }, icon(I.dl, 16), "Download");
+    dl.addEventListener("click", async () => {
+      dl.disabled = true;
+      try {
+        await api("/api/download", { id: st.subject, season: season, episode: episode, release: cur.index, mirror: st.m, provider: prov });
+        toast("Download started. Open the Downloads tab to follow it.");
+        close();
+      } catch (e) { toast(e.message, true); dl.disabled = false; }
+    });
+    body.append(h("div", { style: "display:flex;flex-direction:column;gap:10px" }, go, dl));
   }
 
   async function load() {
@@ -408,6 +480,7 @@ function route() {
   document.querySelectorAll(".backdrop").forEach((n) => n.remove());
   if (path === "/search") return viewSearch();
   if (path === "/favs") return viewFavs();
+  if (path === "/downloads") return viewDownloads();
   if (path.startsWith("/title/")) return viewTitle(decodeURIComponent(path.slice(7)), qs);
   return viewHome();
 }
