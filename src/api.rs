@@ -42,6 +42,8 @@ struct ApiState {
     /// (failed attempts, locked until)
     login_guard: Mutex<(u32, Option<std::time::Instant>)>,
     links: Mutex<Vec<(String, Link)>>,
+    /// Resolved 4KHDHub file links, kept briefly so Play then Download (or a retry) is instant.
+    resolved: Mutex<HashMap<String, (std::time::Instant, Resolved)>>,
 }
 
 /// A one-off stream/file link handed to another device (laptop browser or player).
@@ -83,7 +85,7 @@ struct DownloadReq {
     season: usize,
     episode: usize,
     release_index: usize,
-    mirror_index: usize,
+    mirror_index: Option<usize>,
 }
 
 struct Job {
@@ -138,6 +140,7 @@ pub async fn serve(port: u16, lan: bool, pin: Option<String>) -> std::io::Result
         sessions: Mutex::new(HashSet::new()),
         login_guard: Mutex::new((0, None)),
         links: Mutex::new(Vec::new()),
+        resolved: Mutex::new(HashMap::new()),
     });
     println!("MovieBox phone app is running.");
     println!("On this phone, open http://127.0.0.1:{port} in Chrome.");
@@ -851,21 +854,22 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
     let player_key = body.get("player").and_then(Value::as_str).unwrap_or("");
     let provider = body_provider(&body);
 
-    let mirror_index = body.get("mirror").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let resolved = match resolve_link(
-        state,
+    let target = DownloadReq {
         provider,
-        id,
+        id: id.to_string(),
         season,
         episode,
         release_index,
-        mirror_index,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err((status, message)) => return json_err(status, message),
+        mirror_index: body
+            .get("mirror")
+            .and_then(Value::as_u64)
+            .map(|m| m as usize),
     };
+    let resolved =
+        match resolve_link(state, &target, crate::providers::ResolutionIntent::Playback).await {
+            Ok(r) => r,
+            Err((status, message)) => return json_err(status, message),
+        };
     let (url, headers, max_height) = (resolved.url, resolved.headers, resolved.max_height);
 
     let subtitle_url = subtitle_index.and_then(|index| {
@@ -959,6 +963,7 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
     json_ok(json!({ "started": true, "player": kind.label() }))
 }
 
+#[derive(Clone)]
 struct Resolved {
     url: String,
     headers: Vec<(String, String)>,
@@ -966,17 +971,23 @@ struct Resolved {
     filename: String,
 }
 
-/// Turns a chosen quality + server into a direct file link. For 4KHDHub this opens
-/// only the chosen hoster page, the same way the terminal app does.
+/// Turns a chosen quality + server into a direct file link. For 4KHDHub a chosen server
+/// opens only that hoster page; "auto" (no server given) tries every hoster at once and
+/// keeps the best working one, which is what the terminal app does.
 async fn resolve_link(
     state: &Arc<ApiState>,
-    provider: ProviderKind,
-    id: &str,
-    season: usize,
-    episode: usize,
-    release_index: usize,
-    mirror_index: usize,
+    target: &DownloadReq,
+    intent: crate::providers::ResolutionIntent,
 ) -> Result<Resolved, (u16, String)> {
+    let DownloadReq {
+        provider,
+        id,
+        season,
+        episode,
+        release_index,
+        mirror_index,
+    } = target.clone();
+    let id = id.as_str();
     let releases = cached_releases(state, provider, id, season, episode)
         .await
         .map_err(|e| (502, e))?;
@@ -986,54 +997,73 @@ async fn resolve_link(
             "That quality is no longer available. Reload the list.".into(),
         ));
     };
-    let Some(mirror) = release
-        .mirrors
-        .get(mirror_index)
-        .or_else(|| release.mirrors.first())
-    else {
+    let mirror = release.mirrors.get(mirror_index.unwrap_or(0));
+    let Some(mirror) = mirror.or_else(|| release.mirrors.first()) else {
         return Err((422, "No playable link was found for this quality.".into()));
     };
     let mut max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
     let filename = release.filename.clone();
-    if provider == ProviderKind::FourKHdHub {
-        let mut chosen = release.clone();
-        chosen.mirrors = vec![mirror.clone()];
-        let resolved = tokio::time::timeout(
-            std::time::Duration::from_secs(25),
-            state
-                .service
-                .resolve_fourk_release(&chosen, crate::providers::ResolutionIntent::Playback),
-        )
-        .await;
-        match resolved {
-            Ok(Ok(source)) => {
-                max_height = source.max_height.or(max_height);
-                Ok(Resolved {
-                    url: source.url,
-                    headers: source.headers,
-                    max_height,
-                    filename,
-                })
-            }
-            Ok(Err(err)) => Err((
-                502,
-                format!(
-                    "{} Try another server for this quality.",
-                    err.user_message(ProviderKind::FourKHdHub)
-                ),
-            )),
-            Err(_) => Err((
-                502,
-                "4KHDHub took too long to answer. Try another server for this quality.".into(),
-            )),
-        }
-    } else {
-        Ok(Resolved {
+    if provider != ProviderKind::FourKHdHub {
+        return Ok(Resolved {
             url: mirror.resolver_url.clone(),
             headers: mirror.headers.clone(),
             max_height,
             filename,
-        })
+        });
+    }
+    let cache_key = format!(
+        "{id}:{season}:{episode}:{release_index}:{}:{intent:?}",
+        mirror_index.map_or("auto".to_string(), |m| m.to_string())
+    );
+    if let Ok(mut cache) = state.resolved.lock() {
+        cache.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(300));
+        if let Some((_, hit)) = cache.get(&cache_key) {
+            return Ok(hit.clone());
+        }
+    }
+    let mut chosen = release.clone();
+    if mirror_index.is_some() {
+        chosen.mirrors = vec![mirror.clone()];
+    }
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state.service.resolve_fourk_release(&chosen, intent),
+    )
+    .await;
+    match resolved {
+        Ok(Ok(source)) => {
+            max_height = source.max_height.or(max_height);
+            let out = Resolved {
+                url: source.url,
+                headers: source.headers,
+                max_height,
+                filename,
+            };
+            if let Ok(mut cache) = state.resolved.lock() {
+                cache.insert(cache_key, (std::time::Instant::now(), out.clone()));
+            }
+            Ok(out)
+        }
+        Ok(Err(err)) => Err((
+            502,
+            format!(
+                "{}{}",
+                err.user_message(ProviderKind::FourKHdHub),
+                if mirror_index.is_some() {
+                    " Try another server, or choose Auto."
+                } else {
+                    " Try another quality."
+                }
+            ),
+        )),
+        Err(_) => Err((
+            502,
+            if mirror_index.is_some() {
+                "4KHDHub took too long to answer. Try another server, or choose Auto.".into()
+            } else {
+                "4KHDHub took too long to answer. Try another quality.".into()
+            },
+        )),
     }
 }
 
@@ -1082,20 +1112,11 @@ fn start_job(state: &Arc<ApiState>, job_id: u64) {
                 job.error = Some(message);
             });
         };
-        let resolved = match resolve_link(
-            &state,
-            req.provider,
-            &req.id,
-            req.season,
-            req.episode,
-            req.release_index,
-            req.mirror_index,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err((_, message)) => return fail(message),
-        };
+        let resolved =
+            match resolve_link(&state, &req, crate::providers::ResolutionIntent::Download).await {
+                Ok(r) => r,
+                Err((_, message)) => return fail(message),
+            };
         if cancel.load(Ordering::Relaxed) {
             update_job(&state, job_id, generation, |job| {
                 job.status = JobStatus::Paused
@@ -1226,7 +1247,10 @@ async fn download_start(state: &Arc<ApiState>, req: &Request) -> Reply {
         season: number("season"),
         episode: number("episode"),
         release_index: number("release"),
-        mirror_index: number("mirror"),
+        mirror_index: body
+            .get("mirror")
+            .and_then(Value::as_u64)
+            .map(|m| m as usize),
     };
     {
         let Ok(jobs) = state.jobs.lock() else {
@@ -1426,17 +1450,27 @@ async fn link_create(state: &Arc<ApiState>, req: &Request) -> Reply {
     let provider = body_provider(&body);
     let number = |key: &str| body.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
     let (season, episode) = (number("season"), number("episode"));
-    let resolved = match resolve_link(
-        state,
+    let target = DownloadReq {
         provider,
-        id,
+        id: id.to_string(),
         season,
         episode,
-        number("release"),
-        number("mirror"),
-    )
-    .await
+        release_index: number("release"),
+        mirror_index: body
+            .get("mirror")
+            .and_then(Value::as_u64)
+            .map(|m| m as usize),
+    };
+    let intent = if body
+        .get("download")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
     {
+        crate::providers::ResolutionIntent::Download
+    } else {
+        crate::providers::ResolutionIntent::Playback
+    };
+    let resolved = match resolve_link(state, &target, intent).await {
         Ok(r) => r,
         Err((status, message)) => return json_err(status, message),
     };
@@ -1844,6 +1878,7 @@ mod tests {
             sessions: Mutex::new(HashSet::new()),
             login_guard: Mutex::new((0, None)),
             links: Mutex::new(Vec::new()),
+            resolved: Mutex::new(HashMap::new()),
         })
     }
 
