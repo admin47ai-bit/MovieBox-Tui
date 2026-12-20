@@ -254,6 +254,22 @@ fn catalog_json(item: &CatalogItem) -> Value {
     })
 }
 
+/// Only the two sources this phone app supports. Anything else falls back to MovieBox.
+fn provider_from(value: Option<&str>) -> ProviderKind {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("4khdhub") | Some("fourkhdhub") => ProviderKind::FourKHdHub,
+        _ => ProviderKind::MovieBox,
+    }
+}
+
+fn req_provider(req: &Request) -> ProviderKind {
+    provider_from(req.query.get("provider").map(String::as_str))
+}
+
+fn body_provider(body: &Value) -> ProviderKind {
+    provider_from(body.get("provider").and_then(Value::as_str))
+}
+
 fn param_usize(req: &Request, key: &str) -> usize {
     req.query.get(key).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
@@ -272,40 +288,50 @@ async fn ensure_init(state: &ApiState) {
     }
 }
 
-async fn cached_details(state: &ApiState, id: &str) -> Result<MediaDetails, String> {
+async fn cached_details(
+    state: &ApiState,
+    provider: ProviderKind,
+    id: &str,
+) -> Result<MediaDetails, String> {
+    let key = format!("{}:{id}", provider.cache_key());
     if let Ok(map) = state.details.lock()
-        && let Some(found) = map.get(id)
+        && let Some(found) = map.get(&key)
     {
         return Ok(found.clone());
     }
-    ensure_init(state).await;
+    if provider == ProviderKind::MovieBox {
+        ensure_init(state).await;
+    }
     let fetched = state
         .service
-        .details_typed(ProviderKind::MovieBox, id)
+        .details_typed(provider, id)
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(mut map) = state.details.lock() {
-        map.insert(id.to_string(), fetched.clone());
+        map.insert(key, fetched.clone());
     }
     Ok(fetched)
 }
 
 async fn cached_releases(
     state: &ApiState,
+    provider: ProviderKind,
     id: &str,
     season: usize,
     episode: usize,
 ) -> Result<Vec<Release>, String> {
-    let key = format!("{id}:{season}:{episode}");
+    let key = format!("{}:{id}:{season}:{episode}", provider.cache_key());
     if let Ok(map) = state.releases.lock()
         && let Some(found) = map.get(&key)
     {
         return Ok(found.clone());
     }
-    ensure_init(state).await;
+    if provider == ProviderKind::MovieBox {
+        ensure_init(state).await;
+    }
     let fetched = state
         .service
-        .episode_streams(ProviderKind::MovieBox, id, season, episode)
+        .episode_streams(provider, id, season, episode)
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(mut map) = state.releases.lock() {
@@ -326,6 +352,10 @@ fn health() -> Reply {
         "version": env!("CARGO_PKG_VERSION"),
         "termux": crate::config::is_termux_environment(),
         "players": players,
+        "sources": [
+            { "key": "moviebox", "label": "MovieBox" },
+            { "key": "4khdhub", "label": "4KHDHub" },
+        ],
     }))
 }
 
@@ -345,14 +375,14 @@ async fn search(state: &Arc<ApiState>, req: &Request) -> Reply {
     if query.is_empty() {
         return json_ok(json!({ "items": [] }));
     }
-    ensure_init(state).await;
+    let provider = req_provider(req);
+    if provider == ProviderKind::MovieBox {
+        ensure_init(state).await;
+    }
     let page = param_usize(req, "page").max(1);
-    match state
-        .service
-        .search_typed(ProviderKind::MovieBox, query, page)
-        .await
-    {
+    match state.service.search_typed(provider, query, page).await {
         Ok(items) => json_ok(json!({
+            "provider": provider.cache_key(),
             "items": items.iter().map(catalog_json).collect::<Vec<_>>(),
         })),
         Err(err) => json_err(502, err.to_string()),
@@ -364,14 +394,15 @@ async fn details(state: &Arc<ApiState>, req: &Request) -> Reply {
     if id.is_empty() {
         return json_err(400, "Missing id");
     }
-    let d = match cached_details(state, id).await {
+    let provider = req_provider(req);
+    let d = match cached_details(state, provider, id).await {
         Ok(d) => d,
         Err(err) => return json_err(502, err),
     };
     let favorite = FavoritesManager::new()
         .items
         .iter()
-        .any(|f| f.subject_id == d.id.value);
+        .any(|f| f.subject_id == d.id.value && f.provider == provider.cache_key());
     let seasons: Vec<Value> = d
         .seasons
         .iter()
@@ -387,6 +418,7 @@ async fn details(state: &Arc<ApiState>, req: &Request) -> Reply {
         .collect();
     json_ok(json!({
         "id": d.id.value,
+        "provider": provider.cache_key(),
         "title": clean_title(&d.title),
         "type": if d.is_series() { "series" } else { "movie" },
         "year": d.year,
@@ -415,7 +447,8 @@ async fn streams(state: &Arc<ApiState>, req: &Request) -> Reply {
     }
     let season = param_usize(req, "season");
     let episode = param_usize(req, "episode");
-    match cached_releases(state, id, season, episode).await {
+    let provider = req_provider(req);
+    match cached_releases(state, provider, id, season, episode).await {
         Ok(releases) => {
             let list: Vec<Value> = releases
                 .iter()
@@ -450,7 +483,11 @@ async fn subtitles(state: &Arc<ApiState>, req: &Request) -> Reply {
     let season = param_usize(req, "season");
     let episode = param_usize(req, "episode");
     let release_index = param_usize(req, "release");
-    let releases = match cached_releases(state, id, season, episode).await {
+    let provider = req_provider(req);
+    if provider != ProviderKind::MovieBox {
+        return json_ok(json!({ "subtitles": [] }));
+    }
+    let releases = match cached_releases(state, provider, id, season, episode).await {
         Ok(r) => r,
         Err(err) => return json_err(502, err),
     };
@@ -461,7 +498,7 @@ async fn subtitles(state: &Arc<ApiState>, req: &Request) -> Reply {
     else {
         return json_ok(json!({ "subtitles": [] }));
     };
-    let siblings = match cached_details(state, id).await {
+    let siblings = match cached_details(state, provider, id).await {
         Ok(d) => d.sibling_ids(),
         Err(_) => vec![id.to_string()],
     };
@@ -497,6 +534,7 @@ fn favorites_list() -> Reply {
         .map(|f| {
             json!({
                 "id": f.subject_id,
+                "provider": f.provider,
                 "title": f.title,
                 "type": if f.stype == 2 { "series" } else { "movie" },
                 "year": f.release_year,
@@ -514,12 +552,13 @@ async fn favorites_toggle(state: &Arc<ApiState>, req: &Request) -> Reply {
     let Some(id) = body.get("id").and_then(Value::as_str) else {
         return json_err(400, "Missing id");
     };
-    let details = match cached_details(state, id).await {
+    let provider = body_provider(&body);
+    let details = match cached_details(state, provider, id).await {
         Ok(d) => d,
         Err(err) => return json_err(502, err),
     };
     let mut manager = FavoritesManager::new();
-    let item = FavoriteItem::from_details(ProviderKind::MovieBox.cache_key(), &details);
+    let item = FavoriteItem::from_details(provider.cache_key(), &details);
     let favorite = manager.toggle(item);
     json_ok(json!({ "favorite": favorite }))
 }
@@ -533,6 +572,7 @@ fn recent_list() -> Reply {
         .map(|h| {
             json!({
                 "id": h.subject_id,
+                "provider": h.provider,
                 "title": h.title,
                 "type": if h.stype == 2 { "series" } else { "movie" },
                 "year": h.release_year,
@@ -560,8 +600,9 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
         .and_then(Value::as_u64)
         .map(|v| v as usize);
     let player_key = body.get("player").and_then(Value::as_str).unwrap_or("");
+    let provider = body_provider(&body);
 
-    let releases = match cached_releases(state, id, season, episode).await {
+    let releases = match cached_releases(state, provider, id, season, episode).await {
         Ok(r) => r,
         Err(err) => return json_err(502, err),
     };
@@ -576,9 +617,43 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
     else {
         return json_err(422, "No playable link was found for this quality.");
     };
-    let url = mirror.resolver_url.clone();
-    let headers = mirror.headers.clone();
-    let max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
+    let mut max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
+    let (url, headers) = if provider == ProviderKind::FourKHdHub {
+        // 4KHDHub links are hoster pages. Resolve only the server the user picked,
+        // the same way the terminal app does, then play the direct file it finds.
+        let mut chosen = release.clone();
+        chosen.mirrors = vec![mirror.clone()];
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            state
+                .service
+                .resolve_fourk_release(&chosen, crate::providers::ResolutionIntent::Playback),
+        )
+        .await;
+        match resolved {
+            Ok(Ok(source)) => {
+                max_height = source.max_height.or(max_height);
+                (source.url, source.headers)
+            }
+            Ok(Err(err)) => {
+                return json_err(
+                    502,
+                    format!(
+                        "{} Try another server for this quality.",
+                        err.user_message(ProviderKind::FourKHdHub)
+                    ),
+                );
+            }
+            Err(_) => {
+                return json_err(
+                    502,
+                    "4KHDHub took too long to answer. Try another server for this quality.",
+                );
+            }
+        }
+    } else {
+        (mirror.resolver_url.clone(), mirror.headers.clone())
+    };
 
     let subtitle_url = subtitle_index.and_then(|index| {
         state
@@ -662,13 +737,8 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
         return json_err(502, err);
     }
 
-    if let Ok(details) = cached_details(state, id).await {
-        let item = WatchHistoryItem::from_details(
-            ProviderKind::MovieBox.cache_key(),
-            &details,
-            season,
-            episode,
-        );
+    if let Ok(details) = cached_details(state, provider, id).await {
+        let item = WatchHistoryItem::from_details(provider.cache_key(), &details, season, episode);
         let mut history = HistoryManager::new();
         history.record_start(&item, 0);
         history.save();
@@ -822,6 +892,18 @@ mod tests {
         ))
         .unwrap_err();
         assert!(explain_launch_error(&err).contains("No video player"));
+    }
+
+    #[test]
+    fn provider_param_only_allows_the_two_supported_sources() {
+        assert_eq!(provider_from(None), ProviderKind::MovieBox);
+        assert_eq!(provider_from(Some("4khdhub")), ProviderKind::FourKHdHub);
+        assert_eq!(provider_from(Some("4KHDHub")), ProviderKind::FourKHdHub);
+        assert_eq!(
+            provider_from(Some("bdix_circleftp")),
+            ProviderKind::MovieBox
+        );
+        assert_eq!(provider_from(Some("")), ProviderKind::MovieBox);
     }
 
     #[test]
