@@ -120,6 +120,8 @@ enum Cli {
     },
     Serve {
         port: u16,
+        lan: bool,
+        pin: Option<String>,
     },
     Run,
 }
@@ -179,6 +181,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             }
             "serve" => {
                 let mut port: u16 = 8787;
+                let mut lan = false;
+                let mut pin: Option<String> = None;
                 let mut rest = args[i + 1..].iter();
                 while let Some(arg) = rest.next() {
                     match arg.as_str() {
@@ -189,10 +193,26 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                                 .filter(|&p| p > 0)
                                 .ok_or_else(|| "--port requires a number (1-65535)".to_string())?;
                         }
+                        "--lan" => lan = true,
+                        "--pin" => {
+                            let value = rest
+                                .next()
+                                .filter(|v| {
+                                    (4..=32).contains(&v.len())
+                                        && v.chars().all(|c| c.is_ascii_alphanumeric())
+                                })
+                                .ok_or_else(|| {
+                                    "--pin requires 4 to 32 letters or digits".to_string()
+                                })?;
+                            pin = Some(value.clone());
+                        }
                         other => return Err(format!("unexpected argument: {other}")),
                     }
                 }
-                return Ok(Cli::Serve { port });
+                if pin.is_some() && !lan {
+                    return Err("--pin only works together with --lan".to_string());
+                }
+                return Ok(Cli::Serve { port, lan, pin });
             }
             "-v" | "-V" | "--version" => {
                 if let Some(extra) = args.get(i + 1) {
@@ -206,8 +226,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     Ok(Cli::Run)
 }
 
-const USAGE_HINT: &str =
-    "Usage: moviebox-tui [--help|--version|--doctor|update|serve [--port N]|uninstall [--purge] [--yes]]";
+const USAGE_HINT: &str = "Usage: moviebox-tui [--help|--version|--doctor|update|serve [--port N] [--lan [--pin CODE]]|uninstall [--purge] [--yes]]";
 
 async fn run_update() -> bool {
     use std::io::Write as _;
@@ -516,9 +535,9 @@ async fn main() -> std::io::Result<()> {
             moviebox_tui::proxy::run_sidecar(target_url, sub_url, max_height).await;
             return Ok(());
         }
-        Ok(Cli::Serve { port }) => {
+        Ok(Cli::Serve { port, lan, pin }) => {
             moviebox_tui::logging::init();
-            if let Err(e) = moviebox_tui::api::serve(port).await {
+            if let Err(e) = moviebox_tui::api::serve(port, lan, pin).await {
                 eprintln!("error: could not start the phone server on port {port}: {e}");
                 std::process::exit(1);
             }
@@ -532,7 +551,9 @@ async fn main() -> std::io::Result<()> {
             println!("    moviebox-tui <COMMAND>\n");
             println!("COMMANDS:");
             println!("    update             Check for, download, and install the latest release");
-            println!("    serve [--port N]   Start the touch web UI for phones (default port 8787)");
+            println!(
+                "    serve [--port N] [--lan [--pin CODE]]   Start the touch web UI (default port 8787); --lan lets a laptop on the same Wi-Fi use it with a PIN"
+            );
             println!("    uninstall          Remove this binary [--purge] [--yes]\n");
             println!("OPTIONS:");
             println!("    -h, --help           Print help information");
@@ -672,13 +693,39 @@ mod tests {
         assert!(parse_cli(&args(&["uninstall", "--bogus"])).is_err());
         assert!(matches!(
             parse_cli(&args(&["serve"])),
-            Ok(Cli::Serve { port: 8787 })
+            Ok(Cli::Serve {
+                port: 8787,
+                lan: false,
+                pin: None
+            })
         ));
         assert!(matches!(
             parse_cli(&args(&["serve", "--port", "9000"])),
-            Ok(Cli::Serve { port: 9000 })
+            Ok(Cli::Serve {
+                port: 9000,
+                lan: false,
+                pin: None
+            })
         ));
         assert!(parse_cli(&args(&["serve", "--port"])).is_err());
+        assert!(matches!(
+            parse_cli(&args(&["serve", "--lan"])),
+            Ok(Cli::Serve {
+                lan: true,
+                pin: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli(&args(&["serve", "--lan", "--pin", "123456"])),
+            Ok(Cli::Serve {
+                lan: true,
+                pin: Some(_),
+                ..
+            })
+        ));
+        assert!(parse_cli(&args(&["serve", "--pin", "123456"])).is_err());
+        assert!(parse_cli(&args(&["serve", "--lan", "--pin", "1"])).is_err());
         assert!(parse_cli(&args(&["serve", "--bogus"])).is_err());
     }
 }

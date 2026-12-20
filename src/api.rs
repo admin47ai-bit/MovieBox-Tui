@@ -7,7 +7,7 @@
 //! is not a loopback name (DNS rebinding) and requires a custom header on POSTs
 //! (so a web page on another site cannot trigger playback).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +36,24 @@ struct ApiState {
     subtitles: Mutex<HashMap<String, Vec<SubtitleOption>>>,
     jobs: Mutex<HashMap<u64, Job>>,
     next_job: AtomicU64,
+    /// PIN for other devices on the Wi-Fi (set only when started with `--lan`).
+    pin: Option<String>,
+    sessions: Mutex<HashSet<String>>,
+    /// (failed attempts, locked until)
+    login_guard: Mutex<(u32, Option<std::time::Instant>)>,
+    links: Mutex<Vec<(String, Link)>>,
 }
+
+/// A one-off stream/file link handed to another device (laptop browser or player).
+#[derive(Clone)]
+struct Link {
+    url: String,
+    headers: Vec<(String, String)>,
+    filename: String,
+    subtitle: Option<String>,
+}
+
+const MAX_LINKS: usize = 40;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobStatus {
@@ -89,11 +106,26 @@ struct Request {
     query: HashMap<String, String>,
     host: String,
     has_ui_header: bool,
+    range: Option<String>,
+    cookie: String,
+    /// True for the phone itself (loopback) and for anyone holding a valid PIN session.
+    trusted: bool,
+    /// True when the request comes from another device (not loopback).
+    remote: bool,
     body: Vec<u8>,
 }
 
-pub async fn serve(port: u16) -> std::io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+pub async fn serve(port: u16, lan: bool, pin: Option<String>) -> std::io::Result<()> {
+    let bind_addr = if lan { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = TcpListener::bind((bind_addr, port)).await?;
+    let pin = if lan {
+        Some(pin.unwrap_or_else(|| {
+            use rand::RngExt;
+            format!("{:06}", rand::rng().random_range(0..1_000_000u32))
+        }))
+    } else {
+        None
+    };
     let state = Arc::new(ApiState {
         service: Arc::new(MovieBoxService::new()),
         inited: AtomicBool::new(false),
@@ -102,39 +134,167 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
         subtitles: Mutex::new(HashMap::new()),
         jobs: Mutex::new(HashMap::new()),
         next_job: AtomicU64::new(1),
+        pin: pin.clone(),
+        sessions: Mutex::new(HashSet::new()),
+        login_guard: Mutex::new((0, None)),
+        links: Mutex::new(Vec::new()),
     });
     println!("MovieBox phone app is running.");
-    println!("Open http://127.0.0.1:{port} in your browser. Press Ctrl+C to stop.");
+    println!("On this phone, open http://127.0.0.1:{port} in Chrome.");
+    if let Some(pin) = &pin {
+        match lan_ip() {
+            Some(ip) => println!("On a laptop or PC on the same Wi-Fi, open http://{ip}:{port}"),
+            None => println!(
+                "On a laptop or PC on the same Wi-Fi, open http://<this phone's Wi-Fi address>:{port}"
+            ),
+        }
+        println!("PIN for other devices: {pin}");
+        println!(
+            "Anyone on your Wi-Fi who has the PIN can use this app. Stop it with Ctrl+C when done."
+        );
+    } else {
+        println!("Press Ctrl+C to stop.");
+    }
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
         let state = state.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle(stream, state, port).await {
+            if let Err(err) = handle(stream, peer, state, port).await {
                 log::debug!("api connection error: {err}");
             }
         });
     }
 }
 
-async fn handle(mut stream: TcpStream, state: Arc<ApiState>, port: u16) -> std::io::Result<()> {
-    let request = match read_request(&mut stream).await {
+/// The address other devices on the same Wi-Fi would use to reach this phone.
+fn lan_ip() -> Option<std::net::IpAddr> {
+    // Connecting a UDP socket sends nothing; it only asks the OS which address it would use.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Host header rules. The phone itself uses 127.0.0.1/localhost. Other devices must use a
+/// plain IP address (never a name), which blocks DNS-rebinding tricks from web pages.
+fn host_allowed(host: &str, port: u16, remote: bool) -> bool {
+    let local = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    if local.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+        return true;
+    }
+    if !remote {
+        return false;
+    }
+    host.parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.port() == port)
+}
+
+fn cookie_value(cookies: &str, name: &str) -> Option<String> {
+    cookies.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
+}
+
+fn session_ok(state: &ApiState, cookies: &str) -> bool {
+    cookie_value(cookies, "mb_session")
+        .is_some_and(|c| state.sessions.lock().is_ok_and(|s| s.contains(&c)))
+}
+
+async fn handle(
+    mut stream: TcpStream,
+    peer: std::net::SocketAddr,
+    state: Arc<ApiState>,
+    port: u16,
+) -> std::io::Result<()> {
+    let mut request = match read_request(&mut stream).await {
         Some(r) => r,
         None => {
             return write_reply(&mut stream, json_err(400, "Bad request")).await;
         }
     };
-    let allowed_hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
-    if !allowed_hosts
-        .iter()
-        .any(|h| h.eq_ignore_ascii_case(&request.host))
-    {
+    request.remote = !peer.ip().is_loopback();
+    if !host_allowed(&request.host, port, request.remote) {
         return write_reply(&mut stream, json_err(403, "Forbidden host")).await;
     }
     if request.method == "POST" && !request.has_ui_header {
         return write_reply(&mut stream, json_err(403, "Missing UI header")).await;
     }
-    let reply = route(&state, &request).await;
-    write_reply(&mut stream, reply).await
+    // The phone itself is trusted. Other devices need the PIN (a session cookie), except
+    // for the page itself and the login calls. Stream links carry their own secret token.
+    request.trusted = !request.remote || session_ok(&state, &request.cookie);
+    let p = request.path.as_str();
+    if p.starts_with("/s/") || p.starts_with("/sub/") {
+        return serve_link(&mut stream, &state, &request).await;
+    }
+    let open = matches!(p, "/" | "/index.html" | "/api/auth" | "/api/login");
+    if !request.trusted && !open {
+        return write_reply(&mut stream, json_err(401, "pin_required")).await;
+    }
+    let (reply, cookie) = if request.path == "/api/login" && request.method == "POST" {
+        login(&state, &request)
+    } else {
+        (route(&state, &request).await, None)
+    };
+    write_reply_with(&mut stream, reply, cookie.as_deref()).await
+}
+
+fn login(state: &Arc<ApiState>, req: &Request) -> (Reply, Option<String>) {
+    let Some(pin) = state.pin.as_deref() else {
+        return (json_ok(json!({ "ok": true })), None);
+    };
+    if let Ok(guard) = state.login_guard.lock()
+        && let Some(until) = guard.1
+        && until > std::time::Instant::now()
+    {
+        return (
+            json_err(429, "Too many wrong PINs. Wait a minute and try again."),
+            None,
+        );
+    }
+    let given = serde_json::from_slice::<Value>(&req.body)
+        .ok()
+        .and_then(|b| {
+            b.get("pin")
+                .and_then(Value::as_str)
+                .map(|p| p.trim().to_string())
+        })
+        .unwrap_or_default();
+    let ok = given.len() == pin.len()
+        && given
+            .bytes()
+            .zip(pin.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    if !ok {
+        if let Ok(mut guard) = state.login_guard.lock() {
+            guard.0 += 1;
+            if guard.0 >= 5 {
+                guard.0 = 0;
+                guard.1 = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+            }
+        }
+        return (json_err(401, "Wrong PIN."), None);
+    }
+    if let Ok(mut guard) = state.login_guard.lock() {
+        *guard = (0, None);
+    }
+    let session = {
+        use rand::RngExt;
+        format!("{:032x}", rand::rng().random::<u128>())
+    };
+    if let Ok(mut sessions) = state.sessions.lock() {
+        if sessions.len() > 50 {
+            sessions.clear();
+        }
+        sessions.insert(session.clone());
+    }
+    (
+        json_ok(json!({ "ok": true })),
+        Some(format!(
+            "mb_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"
+        )),
+    )
 }
 
 async fn read_request(stream: &mut TcpStream) -> Option<Request> {
@@ -163,6 +323,8 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut host = String::new();
     let mut content_length = 0usize;
     let mut has_ui_header = false;
+    let mut range = None;
+    let mut cookie = String::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim().to_ascii_lowercase();
@@ -171,6 +333,8 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
                 "host" => host = value.to_string(),
                 "content-length" => content_length = value.parse().unwrap_or(0),
                 "x-moviebox-ui" => has_ui_header = value == "1",
+                "range" => range = Some(value.to_string()),
+                "cookie" => cookie = value.to_string(),
                 _ => {}
             }
         }
@@ -203,6 +367,10 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
         query,
         host,
         has_ui_header,
+        range,
+        cookie,
+        trusted: false,
+        remote: false,
         body,
     })
 }
@@ -218,18 +386,40 @@ fn percent_decode(s: &str) -> String {
         .to_string()
 }
 
-async fn write_reply(stream: &mut TcpStream, reply: Reply) -> std::io::Result<()> {
-    let (status, content_type, body) = reply;
-    let reason = match status {
+fn reason_for(status: u16) -> &'static str {
+    match status {
         200 => "OK",
+        206 => "Partial Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        416 => "Range Not Satisfiable",
         422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
         _ => "Bad Gateway",
-    };
+    }
+}
+
+async fn write_reply(stream: &mut TcpStream, reply: Reply) -> std::io::Result<()> {
+    write_reply_with(stream, reply, None).await
+}
+
+async fn write_reply_with(
+    stream: &mut TcpStream,
+    reply: Reply,
+    set_cookie: Option<&str>,
+) -> std::io::Result<()> {
+    let (status, content_type, body) = reply;
+    let reason = reason_for(status);
+    let cookie_line = set_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n{cookie_line}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -260,7 +450,12 @@ async fn route(state: &Arc<ApiState>, req: &Request) -> Reply {
             "text/html; charset=utf-8",
             INDEX_HTML.as_bytes().to_vec(),
         ),
-        ("GET", "/api/health") => health(),
+        ("GET", "/api/health") => health(req),
+        ("GET", "/api/auth") => json_ok(json!({
+            "required": state.pin.is_some() && req.remote,
+            "ok": req.trusted,
+        })),
+        ("POST", "/api/link") => link_create(state, req).await,
         ("GET", "/api/home") => home(state, req).await,
         ("GET", "/api/search") => search(state, req).await,
         ("GET", "/api/details") => details(state, req).await,
@@ -395,7 +590,7 @@ async fn cached_releases(
 
 // ---------- routes ----------
 
-fn health() -> Reply {
+fn health(req: &Request) -> Reply {
     let players: Vec<Value> = crate::player::detect()
         .into_iter()
         .map(|kind| json!({ "key": kind.config_key(), "label": kind.label() }))
@@ -405,6 +600,7 @@ fn health() -> Reply {
         "version": env!("CARGO_PKG_VERSION"),
         "termux": crate::config::is_termux_environment(),
         "players": players,
+        "remote": req.remote,
         "sources": [
             { "key": "moviebox", "label": "MovieBox" },
             { "key": "4khdhub", "label": "4KHDHub" },
@@ -935,22 +1131,7 @@ fn start_job(state: &Arc<ApiState>, job_id: u64) {
             req.season,
             req.episode,
         );
-        let extension = resolved
-            .url
-            .split(['?', '#'])
-            .next()
-            .and_then(|path| path.rsplit('.').next())
-            .map(str::to_ascii_lowercase)
-            .filter(|e| matches!(e.as_str(), "mp4" | "mkv" | "webm" | "ts"))
-            .or_else(|| {
-                resolved
-                    .filename
-                    .rsplit('.')
-                    .next()
-                    .map(str::to_ascii_lowercase)
-                    .filter(|e| matches!(e.as_str(), "mp4" | "mkv" | "webm" | "ts"))
-            })
-            .unwrap_or_else(|| "mp4".to_string());
+        let extension = pick_extension(&resolved.url, &resolved.filename);
         if already_downloaded(&target_dir, &base_name) {
             return fail("Already downloaded. Look in your Downloads folder.".into());
         }
@@ -1183,6 +1364,325 @@ fn downloads_action(state: &Arc<ApiState>, req: &Request) -> Reply {
     json_ok(json!({ "ok": true }))
 }
 
+// ---------- links for other devices (laptop browser / VLC) ----------
+
+fn pick_extension(url: &str, filename: &str) -> String {
+    let known = |e: &String| matches!(e.as_str(), "mp4" | "mkv" | "webm" | "ts");
+    url.split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('.').next())
+        .map(str::to_ascii_lowercase)
+        .filter(known)
+        .or_else(|| {
+            filename
+                .rsplit('.')
+                .next()
+                .map(str::to_ascii_lowercase)
+                .filter(known)
+        })
+        .unwrap_or_else(|| "mp4".to_string())
+}
+
+fn srt_to_vtt(text: &str) -> String {
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim_start().starts_with("WEBVTT") {
+        return text.to_string();
+    }
+    let mut out = String::from("WEBVTT\n\n");
+    for line in text.replace("\r\n", "\n").lines() {
+        if line.contains("-->") {
+            out.push_str(&line.replace(',', "."));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn stream_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::net::http_client_builder_base()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn encode_path_segment(name: &str) -> String {
+    percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+async fn link_create(state: &Arc<ApiState>, req: &Request) -> Reply {
+    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+        return json_err(400, "Invalid JSON");
+    };
+    let Some(id) = body.get("id").and_then(Value::as_str) else {
+        return json_err(400, "Missing id");
+    };
+    let provider = body_provider(&body);
+    let number = |key: &str| body.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
+    let (season, episode) = (number("season"), number("episode"));
+    let resolved = match resolve_link(
+        state,
+        provider,
+        id,
+        season,
+        episode,
+        number("release"),
+        number("mirror"),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err((status, message)) => return json_err(status, message),
+    };
+    if crate::player::is_dash_url(&resolved.url) || !crate::net::is_http_url(&resolved.url) {
+        return json_err(
+            422,
+            "This stream type cannot be opened in a browser or saved as a file. Pick another quality or server.",
+        );
+    }
+    let details = match cached_details(state, provider, id).await {
+        Ok(d) => d,
+        Err(err) => return json_err(502, err),
+    };
+    let stem = crate::download::safe_file_stem(&clean_title(&details.title));
+    let name = if details.is_series() {
+        format!("{stem} - S{season:02}E{episode:02}")
+    } else {
+        stem
+    };
+    let filename = format!(
+        "{name}.{}",
+        pick_extension(&resolved.url, &resolved.filename)
+    );
+    let subtitle = body
+        .get("subtitle")
+        .and_then(Value::as_u64)
+        .and_then(|index| {
+            state
+                .subtitles
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&format!("{id}:{season}:{episode}")).cloned())
+                .and_then(|list| list.get(index as usize).map(|s| s.url.clone()))
+        })
+        .filter(|u| crate::net::is_http_url(u));
+    let token = {
+        use rand::RngExt;
+        format!("{:032x}", rand::rng().random::<u128>())
+    };
+    let has_sub = subtitle.is_some();
+    if let Ok(mut links) = state.links.lock() {
+        if links.len() >= MAX_LINKS {
+            links.remove(0);
+        }
+        links.push((
+            token.clone(),
+            Link {
+                url: resolved.url,
+                headers: resolved.headers,
+                filename: filename.clone(),
+                subtitle,
+            },
+        ));
+    }
+    json_ok(json!({
+        "url": format!("/s/{token}/{}", encode_path_segment(&filename)),
+        "m3u": format!("/s/{token}/play.m3u"),
+        "sub": has_sub.then(|| format!("/sub/{token}.vtt")),
+        "name": filename,
+    }))
+}
+
+fn find_link(state: &ApiState, token: &str) -> Option<Link> {
+    state.links.lock().ok().and_then(|links| {
+        links
+            .iter()
+            .find(|(t, _)| t == token)
+            .map(|(_, l)| l.clone())
+    })
+}
+
+fn video_type(link: &Link, upstream: Option<&str>) -> &'static str {
+    if let Some(ct) = upstream {
+        if ct.starts_with("video/mp4") {
+            return "video/mp4";
+        }
+        if ct.starts_with("video/webm") {
+            return "video/webm";
+        }
+        if ct.starts_with("video/x-matroska") {
+            return "video/x-matroska";
+        }
+    }
+    match link.filename.rsplit('.').next() {
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        Some("ts") => "video/mp2t",
+        _ => "video/mp4",
+    }
+}
+
+async fn serve_link(
+    stream: &mut TcpStream,
+    state: &Arc<ApiState>,
+    req: &Request,
+) -> std::io::Result<()> {
+    if req.method != "GET" {
+        return write_reply(stream, json_err(405, "Method not allowed")).await;
+    }
+    // Subtitles for the browser player (converted to WebVTT).
+    if let Some(token) = req
+        .path
+        .strip_prefix("/sub/")
+        .and_then(|t| t.strip_suffix(".vtt"))
+    {
+        let Some(sub_url) = find_link(state, token).and_then(|l| l.subtitle) else {
+            return write_reply(stream, json_err(404, "Not found")).await;
+        };
+        let fetched = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let resp = stream_client().get(&sub_url).send().await.ok()?;
+            let bytes = resp.bytes().await.ok()?;
+            (bytes.len() <= 2 * 1024 * 1024).then(|| String::from_utf8_lossy(&bytes).to_string())
+        })
+        .await
+        .ok()
+        .flatten();
+        return match fetched {
+            Some(text) => {
+                write_reply(
+                    stream,
+                    (
+                        200,
+                        "text/vtt; charset=utf-8",
+                        srt_to_vtt(&text).into_bytes(),
+                    ),
+                )
+                .await
+            }
+            None => write_reply(stream, json_err(502, "Subtitle could not be loaded")).await,
+        };
+    }
+    let rest = req.path.strip_prefix("/s/").unwrap_or("");
+    let (token, name) = rest.split_once('/').unwrap_or((rest, ""));
+    let Some(link) = find_link(state, token) else {
+        return write_reply(
+            stream,
+            json_err(404, "This link has expired. Start it again."),
+        )
+        .await;
+    };
+    if name == "play.m3u" {
+        let body = format!(
+            "#EXTM3U\n#EXTINF:-1,{}\nhttp://{}/s/{}/{}\n",
+            link.filename,
+            req.host,
+            token,
+            encode_path_segment(&link.filename)
+        );
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Disposition: attachment; filename=\"play.m3u\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body.as_bytes()).await?;
+        return stream.shutdown().await;
+    }
+
+    let mut request = stream_client().get(&link.url);
+    let mut has_ua = false;
+    for (k, v) in &link.headers {
+        if k.eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        request = request.header(k.as_str(), v.as_str());
+    }
+    if !has_ua {
+        request = request.header("User-Agent", state.service.user_agent());
+    }
+    if let Some(range) = &req.range {
+        request = request.header("Range", range.as_str());
+    }
+    let upstream = match request.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return write_reply(
+                stream,
+                json_err(502, format!("Could not reach the server: {err}")),
+            )
+            .await;
+        }
+    };
+    let status = upstream.status().as_u16();
+    if !matches!(status, 200 | 206 | 416) {
+        return write_reply(
+            stream,
+            json_err(
+                502,
+                format!(
+                    "The file server answered HTTP {status}. Try another server for this quality."
+                ),
+            ),
+        )
+        .await;
+    }
+    let header = |name: &str| {
+        upstream
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let content_type = video_type(&link, header("content-type").as_deref());
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+        reason_for(status)
+    );
+    if let Some(len) = header("content-length") {
+        head.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    if let Some(range) = header("content-range") {
+        head.push_str(&format!("Content-Range: {range}\r\n"));
+    }
+    if req.query.get("dl").is_some_and(|v| v == "1") {
+        let ascii: String = link
+            .filename
+            .chars()
+            .map(|c| {
+                if c.is_ascii() && c != '"' && c != '\\' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        head.push_str(&format!(
+            "Content-Disposition: attachment; filename=\"{ascii}\"; filename*=UTF-8''{}\r\n",
+            encode_path_segment(&link.filename)
+        ));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    use futures::StreamExt;
+    let mut body = upstream.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(bytes) => {
+                if stream.write_all(&bytes).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    stream.shutdown().await
+}
+
 fn proxy_sub_url(local_url: &str, remote_sub: &str) -> Option<String> {
     let rest = local_url.strip_prefix("http://")?;
     let mut parts = rest.split('/');
@@ -1329,6 +1829,223 @@ mod tests {
         ))
         .unwrap_err();
         assert!(explain_launch_error(&err).contains("No video player"));
+    }
+
+    fn test_state(pin: Option<&str>) -> Arc<ApiState> {
+        Arc::new(ApiState {
+            service: Arc::new(MovieBoxService::new()),
+            inited: AtomicBool::new(true),
+            details: Mutex::new(HashMap::new()),
+            releases: Mutex::new(HashMap::new()),
+            subtitles: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(HashMap::new()),
+            next_job: AtomicU64::new(1),
+            pin: pin.map(str::to_string),
+            sessions: Mutex::new(HashSet::new()),
+            login_guard: Mutex::new((0, None)),
+            links: Mutex::new(Vec::new()),
+        })
+    }
+
+    async fn raw_get(port: u16, request: &str) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        sock.write_all(request.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        sock.read_to_end(&mut out).await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn stream_link_proxies_range_requests_with_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Upstream file server: needs a Referer header, supports "bytes=A-B".
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let served = data.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    return;
+                };
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    if !req.contains("referer: https://hoster.example") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let (status, body, extra) =
+                        match req.lines().find_map(|l| l.strip_prefix("range: bytes=")) {
+                            Some(r) => {
+                                let (a, b) = r.split_once('-').unwrap();
+                                let a: usize = a.parse().unwrap();
+                                let b: usize = b.trim().parse().unwrap_or(served.len() - 1);
+                                (
+                                    "206 Partial Content",
+                                    served[a..=b].to_vec(),
+                                    format!("Content-Range: bytes {a}-{b}/{}\r\n", served.len()),
+                                )
+                            }
+                            None => ("200 OK", served.clone(), String::new()),
+                        };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n{extra}\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let state = test_state(None);
+        state.links.lock().unwrap().push((
+            "tok123".into(),
+            Link {
+                url: format!("http://127.0.0.1:{up_port}/video.mkv"),
+                headers: vec![("Referer".into(), "https://hoster.example/".into())],
+                filename: "My Film.mkv".into(),
+                subtitle: None,
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    return;
+                };
+                let st = st.clone();
+                tokio::spawn(async move {
+                    let _ = handle(stream, peer, st, port).await;
+                });
+            }
+        });
+
+        let host = format!("127.0.0.1:{port}");
+        // Ranged request -> 206 with the right slice and Content-Range.
+        let out = raw_get(
+            port,
+            &format!(
+                "GET /s/tok123/My%20Film.mkv HTTP/1.1\r\nHost: {host}\r\nRange: bytes=10-19\r\n\r\n"
+            ),
+        )
+        .await;
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&out[..split]).to_string();
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(head.contains("Content-Range: bytes 10-19/100000"), "{head}");
+        assert!(head.contains("Content-Type: video/x-matroska"), "{head}");
+        assert_eq!(&out[split + 4..], &data[10..=19]);
+
+        // Full download with attachment name.
+        let out = raw_get(
+            port,
+            &format!("GET /s/tok123/My%20Film.mkv?dl=1 HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&out[..split]).to_string();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            head.contains("Content-Disposition: attachment; filename=\"My Film.mkv\""),
+            "{head}"
+        );
+        assert_eq!(out.len() - split - 4, data.len());
+
+        // m3u for VLC points back at this server.
+        let out = raw_get(
+            port,
+            &format!("GET /s/tok123/play.m3u HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(
+            text.contains(&format!("http://{host}/s/tok123/My%20Film%2Emkv")),
+            "{text}"
+        );
+
+        // Unknown token -> 404.
+        let out = raw_get(
+            port,
+            &format!("GET /s/nope/x.mkv HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn wrong_pin_is_rejected_and_five_misses_lock_out() {
+        let state = test_state(Some("123456"));
+        let mk = |pin: &str| Request {
+            method: "POST".into(),
+            path: "/api/login".into(),
+            query: HashMap::new(),
+            host: String::new(),
+            has_ui_header: true,
+            range: None,
+            cookie: String::new(),
+            trusted: false,
+            remote: true,
+            body: serde_json::to_vec(&json!({ "pin": pin })).unwrap(),
+        };
+        for _ in 0..5 {
+            assert_eq!(login(&state, &mk("000000")).0.0, 401);
+        }
+        // Locked out now, even for the right PIN.
+        assert_eq!(login(&state, &mk("123456")).0.0, 429);
+        *state.login_guard.lock().unwrap() = (0, None);
+        let (reply, cookie) = login(&state, &mk("123456"));
+        assert_eq!(reply.0, 200);
+        let cookie = cookie.expect("session cookie");
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        let value = cookie.split(';').next().unwrap().to_string();
+        assert!(session_ok(&state, &value));
+        assert!(!session_ok(&state, "mb_session=forged"));
+    }
+
+    #[test]
+    fn host_rules_block_names_for_remote_devices() {
+        assert!(host_allowed("127.0.0.1:8787", 8787, false));
+        assert!(host_allowed("localhost:8787", 8787, true));
+        assert!(host_allowed("192.168.1.20:8787", 8787, true));
+        assert!(!host_allowed("192.168.1.20:8787", 8787, false));
+        assert!(!host_allowed("evil.example.com:8787", 8787, true));
+        assert!(!host_allowed("192.168.1.20:9999", 8787, true));
+        assert!(!host_allowed("192.168.1.20", 8787, true));
+    }
+
+    #[test]
+    fn srt_is_converted_to_webvtt() {
+        let out = srt_to_vtt("1\r\n00:00:01,500 --> 00:00:03,000\r\nHello\r\n");
+        assert!(out.starts_with("WEBVTT\n\n"));
+        assert!(out.contains("00:00:01.500 --> 00:00:03.000"));
+        assert_eq!(srt_to_vtt("WEBVTT\n\nx"), "WEBVTT\n\nx");
+    }
+
+    #[test]
+    fn extension_prefers_url_then_filename() {
+        assert_eq!(pick_extension("https://a/b/c.mkv?x=1", "f.mp4"), "mkv");
+        assert_eq!(pick_extension("https://a/b/stream", "f.webm"), "webm");
+        assert_eq!(pick_extension("https://a/b/stream", "noext"), "mp4");
+    }
+
+    #[test]
+    fn cookie_parsing_finds_the_session() {
+        assert_eq!(
+            cookie_value("a=1; mb_session=abc; b=2", "mb_session").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(cookie_value("a=1", "mb_session"), None);
     }
 
     #[test]
