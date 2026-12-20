@@ -1,14 +1,14 @@
 //! Local JSON API plus the touch web UI used by `moviebox-tui serve`.
 //!
-//! Version 1 covers the MovieBox source only: home, search, details, streams,
-//! subtitles, favorites, recent plays and "play on this phone".
+//! Covers MovieBox and 4KHDHub: home, search, details, streams, subtitles,
+//! favorites, recent plays, "play on this phone" and resumable downloads.
 //!
 //! The server listens on 127.0.0.1 only. It refuses requests whose Host header
 //! is not a loopback name (DNS rebinding) and requires a custom header on POSTs
 //! (so a web page on another site cannot trigger playback).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -34,6 +34,53 @@ struct ApiState {
     details: Mutex<HashMap<String, MediaDetails>>,
     releases: Mutex<HashMap<String, Vec<Release>>>,
     subtitles: Mutex<HashMap<String, Vec<SubtitleOption>>>,
+    jobs: Mutex<HashMap<u64, Job>>,
+    next_job: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobStatus {
+    Preparing,
+    Downloading,
+    Paused,
+    Done,
+    Failed,
+}
+
+impl JobStatus {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Downloading => "downloading",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DownloadReq {
+    provider: ProviderKind,
+    id: String,
+    season: usize,
+    episode: usize,
+    release_index: usize,
+    mirror_index: usize,
+}
+
+struct Job {
+    title: String,
+    label: String,
+    req: DownloadReq,
+    status: JobStatus,
+    downloaded: u64,
+    total: Option<u64>,
+    speed: f64,
+    error: Option<String>,
+    path: Option<String>,
+    cancel: Arc<AtomicBool>,
+    generation: u64,
 }
 
 struct Request {
@@ -53,6 +100,8 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
         details: Mutex::new(HashMap::new()),
         releases: Mutex::new(HashMap::new()),
         subtitles: Mutex::new(HashMap::new()),
+        jobs: Mutex::new(HashMap::new()),
+        next_job: AtomicU64::new(1),
     });
     println!("MovieBox phone app is running.");
     println!("Open http://127.0.0.1:{port} in your browser. Press Ctrl+C to stop.");
@@ -221,6 +270,9 @@ async fn route(state: &Arc<ApiState>, req: &Request) -> Reply {
         ("POST", "/api/favorites/toggle") => favorites_toggle(state, req).await,
         ("GET", "/api/recent") => recent_list(),
         ("POST", "/api/play") => play(state, req).await,
+        ("POST", "/api/download") => download_start(state, req).await,
+        ("GET", "/api/downloads") => downloads_list(state),
+        ("POST", "/api/downloads/action") => downloads_action(state, req),
         _ => json_err(404, "Not found"),
     }
 }
@@ -603,58 +655,22 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
     let player_key = body.get("player").and_then(Value::as_str).unwrap_or("");
     let provider = body_provider(&body);
 
-    let releases = match cached_releases(state, provider, id, season, episode).await {
-        Ok(r) => r,
-        Err(err) => return json_err(502, err),
-    };
-    let Some(release) = releases.get(release_index) else {
-        return json_err(422, "That quality is no longer available. Reload the list.");
-    };
     let mirror_index = body.get("mirror").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let Some(mirror) = release
-        .mirrors
-        .get(mirror_index)
-        .or_else(|| release.mirrors.first())
-    else {
-        return json_err(422, "No playable link was found for this quality.");
+    let resolved = match resolve_link(
+        state,
+        provider,
+        id,
+        season,
+        episode,
+        release_index,
+        mirror_index,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err((status, message)) => return json_err(status, message),
     };
-    let mut max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
-    let (url, headers) = if provider == ProviderKind::FourKHdHub {
-        // 4KHDHub links are hoster pages. Resolve only the server the user picked,
-        // the same way the terminal app does, then play the direct file it finds.
-        let mut chosen = release.clone();
-        chosen.mirrors = vec![mirror.clone()];
-        let resolved = tokio::time::timeout(
-            std::time::Duration::from_secs(25),
-            state
-                .service
-                .resolve_fourk_release(&chosen, crate::providers::ResolutionIntent::Playback),
-        )
-        .await;
-        match resolved {
-            Ok(Ok(source)) => {
-                max_height = source.max_height.or(max_height);
-                (source.url, source.headers)
-            }
-            Ok(Err(err)) => {
-                return json_err(
-                    502,
-                    format!(
-                        "{} Try another server for this quality.",
-                        err.user_message(ProviderKind::FourKHdHub)
-                    ),
-                );
-            }
-            Err(_) => {
-                return json_err(
-                    502,
-                    "4KHDHub took too long to answer. Try another server for this quality.",
-                );
-            }
-        }
-    } else {
-        (mirror.resolver_url.clone(), mirror.headers.clone())
-    };
+    let (url, headers, max_height) = (resolved.url, resolved.headers, resolved.max_height);
 
     let subtitle_url = subtitle_index.and_then(|index| {
         state
@@ -745,6 +761,426 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
         history.save();
     }
     json_ok(json!({ "started": true, "player": kind.label() }))
+}
+
+struct Resolved {
+    url: String,
+    headers: Vec<(String, String)>,
+    max_height: Option<u64>,
+    filename: String,
+}
+
+/// Turns a chosen quality + server into a direct file link. For 4KHDHub this opens
+/// only the chosen hoster page, the same way the terminal app does.
+async fn resolve_link(
+    state: &Arc<ApiState>,
+    provider: ProviderKind,
+    id: &str,
+    season: usize,
+    episode: usize,
+    release_index: usize,
+    mirror_index: usize,
+) -> Result<Resolved, (u16, String)> {
+    let releases = cached_releases(state, provider, id, season, episode)
+        .await
+        .map_err(|e| (502, e))?;
+    let Some(release) = releases.get(release_index) else {
+        return Err((
+            422,
+            "That quality is no longer available. Reload the list.".into(),
+        ));
+    };
+    let Some(mirror) = release
+        .mirrors
+        .get(mirror_index)
+        .or_else(|| release.mirrors.first())
+    else {
+        return Err((422, "No playable link was found for this quality.".into()));
+    };
+    let mut max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
+    let filename = release.filename.clone();
+    if provider == ProviderKind::FourKHdHub {
+        let mut chosen = release.clone();
+        chosen.mirrors = vec![mirror.clone()];
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            state
+                .service
+                .resolve_fourk_release(&chosen, crate::providers::ResolutionIntent::Playback),
+        )
+        .await;
+        match resolved {
+            Ok(Ok(source)) => {
+                max_height = source.max_height.or(max_height);
+                Ok(Resolved {
+                    url: source.url,
+                    headers: source.headers,
+                    max_height,
+                    filename,
+                })
+            }
+            Ok(Err(err)) => Err((
+                502,
+                format!(
+                    "{} Try another server for this quality.",
+                    err.user_message(ProviderKind::FourKHdHub)
+                ),
+            )),
+            Err(_) => Err((
+                502,
+                "4KHDHub took too long to answer. Try another server for this quality.".into(),
+            )),
+        }
+    } else {
+        Ok(Resolved {
+            url: mirror.resolver_url.clone(),
+            headers: mirror.headers.clone(),
+            max_height,
+            filename,
+        })
+    }
+}
+
+// ---------- downloads ----------
+
+fn update_job(state: &ApiState, job_id: u64, generation: u64, f: impl FnOnce(&mut Job)) {
+    if let Ok(mut jobs) = state.jobs.lock()
+        && let Some(job) = jobs.get_mut(&job_id)
+        && job.generation == generation
+    {
+        f(job);
+    }
+}
+
+fn already_downloaded(dir: &std::path::Path, base: &str) -> bool {
+    ["mp4", "mkv", "webm", "ts"].iter().any(|ext| {
+        let file = dir.join(format!("{base}.{ext}"));
+        let partial = dir.join(format!("{base}.{ext}.part"));
+        let partial_meta = dir.join(format!("{base}.{ext}.part.json"));
+        std::fs::metadata(&file).is_ok_and(|m| m.len() > 1024 * 1024)
+            && !partial.exists()
+            && !partial_meta.exists()
+    })
+}
+
+fn start_job(state: &Arc<ApiState>, job_id: u64) {
+    let (req, cancel, generation) = {
+        let Ok(mut jobs) = state.jobs.lock() else {
+            return;
+        };
+        let Some(job) = jobs.get_mut(&job_id) else {
+            return;
+        };
+        job.generation += 1;
+        job.cancel = Arc::new(AtomicBool::new(false));
+        job.status = JobStatus::Preparing;
+        job.error = None;
+        job.speed = 0.0;
+        (job.req.clone(), job.cancel.clone(), job.generation)
+    };
+    let state = state.clone();
+    tokio::spawn(async move {
+        let fail = |message: String| {
+            update_job(&state, job_id, generation, |job| {
+                job.status = JobStatus::Failed;
+                job.error = Some(message);
+            });
+        };
+        let resolved = match resolve_link(
+            &state,
+            req.provider,
+            &req.id,
+            req.season,
+            req.episode,
+            req.release_index,
+            req.mirror_index,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err((_, message)) => return fail(message),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            update_job(&state, job_id, generation, |job| {
+                job.status = JobStatus::Paused
+            });
+            return;
+        }
+        if crate::player::is_dash_url(&resolved.url) {
+            return fail(
+                "This stream type cannot be saved as a file. Pick another quality or server."
+                    .into(),
+            );
+        }
+        let details = match cached_details(&state, req.provider, &req.id).await {
+            Ok(d) => d,
+            Err(err) => return fail(err),
+        };
+        if crate::config::is_termux_environment()
+            && let Some(home) = dirs::home_dir()
+            && !home.join("storage/downloads").exists()
+        {
+            return fail(
+                "Phone storage is not linked yet. In Termux run: termux-setup-storage, allow access, then try again."
+                    .into(),
+            );
+        }
+        let raw_title = clean_title(&details.title);
+        let safe_title = crate::download::safe_file_stem(&raw_title);
+        let base_dir = crate::service::resolve_download_dir(None);
+        let (target_dir, base_name) = crate::download::resolve_media_target(
+            &base_dir,
+            &safe_title,
+            details.is_series(),
+            req.season,
+            req.episode,
+        );
+        let extension = resolved
+            .url
+            .split(['?', '#'])
+            .next()
+            .and_then(|path| path.rsplit('.').next())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| matches!(e.as_str(), "mp4" | "mkv" | "webm" | "ts"))
+            .or_else(|| {
+                resolved
+                    .filename
+                    .rsplit('.')
+                    .next()
+                    .map(str::to_ascii_lowercase)
+                    .filter(|e| matches!(e.as_str(), "mp4" | "mkv" | "webm" | "ts"))
+            })
+            .unwrap_or_else(|| "mp4".to_string());
+        if already_downloaded(&target_dir, &base_name) {
+            return fail("Already downloaded. Look in your Downloads folder.".into());
+        }
+        if let Err(err) = tokio::fs::create_dir_all(&target_dir).await {
+            return fail(format!("Could not create the download folder: {err}"));
+        }
+        let destination = target_dir.join(format!("{base_name}.{extension}"));
+        let shown = destination.display().to_string();
+        update_job(&state, job_id, generation, |job| {
+            job.status = JobStatus::Downloading;
+            job.path = Some(shown);
+        });
+
+        let mut builder = crate::net::http_client_builder_base()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(30));
+        let mut has_ua = false;
+        let mut header_map = reqwest::header::HeaderMap::new();
+        for (k, v) in &resolved.headers {
+            if k.eq_ignore_ascii_case("user-agent") {
+                has_ua = true;
+                builder = builder.user_agent(v);
+            } else if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                header_map.insert(name, val);
+            }
+        }
+        if !has_ua {
+            builder = builder.user_agent(state.service.user_agent().to_string());
+        }
+        let client = builder
+            .default_headers(header_map)
+            .build()
+            .unwrap_or_else(|_| state.service.http_client().clone());
+
+        let progress_state = state.clone();
+        let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let outcome = crate::download::download(
+            &client,
+            &resolved.url,
+            &destination,
+            cancel.clone(),
+            move |p| {
+                if last.elapsed() < std::time::Duration::from_millis(400) {
+                    return;
+                }
+                last = std::time::Instant::now();
+                update_job(&progress_state, job_id, generation, |job| {
+                    job.status = JobStatus::Downloading;
+                    job.downloaded = p.downloaded;
+                    job.total = p.total;
+                    job.speed = p.bytes_per_second;
+                });
+            },
+        )
+        .await;
+        match outcome {
+            Ok(crate::download::DownloadOutcome::Completed { bytes }) => {
+                update_job(&state, job_id, generation, |job| {
+                    job.status = JobStatus::Done;
+                    job.downloaded = bytes;
+                    job.total = Some(bytes);
+                    job.speed = 0.0;
+                });
+            }
+            Ok(crate::download::DownloadOutcome::Paused { bytes }) => {
+                update_job(&state, job_id, generation, |job| {
+                    job.status = JobStatus::Paused;
+                    job.downloaded = bytes;
+                    job.speed = 0.0;
+                });
+            }
+            Err(err) => fail(err.user_message()),
+        }
+    });
+}
+
+async fn download_start(state: &Arc<ApiState>, req: &Request) -> Reply {
+    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+        return json_err(400, "Invalid JSON");
+    };
+    let Some(id) = body.get("id").and_then(Value::as_str) else {
+        return json_err(400, "Missing id");
+    };
+    let provider = body_provider(&body);
+    let number = |key: &str| body.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
+    let dreq = DownloadReq {
+        provider,
+        id: id.to_string(),
+        season: number("season"),
+        episode: number("episode"),
+        release_index: number("release"),
+        mirror_index: number("mirror"),
+    };
+    {
+        let Ok(jobs) = state.jobs.lock() else {
+            return json_err(500, "Busy, try again");
+        };
+        let duplicate = jobs.values().any(|j| {
+            matches!(
+                j.status,
+                JobStatus::Preparing | JobStatus::Downloading | JobStatus::Paused
+            ) && j.req.provider == dreq.provider
+                && j.req.id == dreq.id
+                && j.req.season == dreq.season
+                && j.req.episode == dreq.episode
+        });
+        if duplicate {
+            return json_err(409, "This is already in your Downloads.");
+        }
+        if jobs
+            .values()
+            .filter(|j| matches!(j.status, JobStatus::Preparing | JobStatus::Downloading))
+            .count()
+            >= 3
+        {
+            return json_err(
+                429,
+                "Three downloads are running. Wait for one to finish or pause it.",
+            );
+        }
+    }
+    let title = match cached_details(state, provider, id).await {
+        Ok(d) => {
+            let t = clean_title(&d.title);
+            if d.is_series() {
+                format!("{t} · S{} E{}", dreq.season, dreq.episode)
+            } else {
+                t
+            }
+        }
+        Err(err) => return json_err(502, err),
+    };
+    let label = cached_releases(state, provider, id, dreq.season, dreq.episode)
+        .await
+        .ok()
+        .and_then(|r| r.get(dreq.release_index).and_then(|r| r.quality.clone()))
+        .unwrap_or_default();
+    let job_id = state.next_job.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut jobs) = state.jobs.lock() {
+        jobs.insert(
+            job_id,
+            Job {
+                title,
+                label,
+                req: dreq,
+                status: JobStatus::Preparing,
+                downloaded: 0,
+                total: None,
+                speed: 0.0,
+                error: None,
+                path: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                generation: 0,
+            },
+        );
+    }
+    start_job(state, job_id);
+    json_ok(json!({ "started": true, "job": job_id }))
+}
+
+fn downloads_list(state: &Arc<ApiState>) -> Reply {
+    let mut items: Vec<(u64, Value)> = Vec::new();
+    if let Ok(jobs) = state.jobs.lock() {
+        for (id, j) in jobs.iter() {
+            items.push((
+                *id,
+                json!({
+                    "id": id,
+                    "title": j.title,
+                    "label": j.label,
+                    "status": j.status.key(),
+                    "downloaded": j.downloaded,
+                    "total": j.total,
+                    "speed": j.speed,
+                    "error": j.error,
+                    "path": j.path,
+                }),
+            ));
+        }
+    }
+    items.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+    json_ok(json!({ "items": items.into_iter().map(|(_, v)| v).collect::<Vec<_>>() }))
+}
+
+fn downloads_action(state: &Arc<ApiState>, req: &Request) -> Reply {
+    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+        return json_err(400, "Invalid JSON");
+    };
+    let (Some(id), Some(action)) = (
+        body.get("id").and_then(Value::as_u64),
+        body.get("action").and_then(Value::as_str),
+    ) else {
+        return json_err(400, "Missing id or action");
+    };
+    let status = {
+        let Ok(mut jobs) = state.jobs.lock() else {
+            return json_err(500, "Busy, try again");
+        };
+        let Some(job) = jobs.get_mut(&id) else {
+            return json_err(404, "That download is gone.");
+        };
+        match action {
+            "pause" => {
+                job.cancel.store(true, Ordering::Relaxed);
+                if job.status == JobStatus::Preparing {
+                    job.status = JobStatus::Paused;
+                }
+                job.status
+            }
+            "remove" => {
+                job.cancel.store(true, Ordering::Relaxed);
+                jobs.remove(&id);
+                return json_ok(json!({ "ok": true }));
+            }
+            "resume" => {
+                if !matches!(job.status, JobStatus::Paused | JobStatus::Failed) {
+                    return json_err(409, "Nothing to resume.");
+                }
+                job.status
+            }
+            _ => return json_err(400, "Unknown action"),
+        }
+    };
+    if action == "resume" && status != JobStatus::Done {
+        start_job(state, id);
+    }
+    json_ok(json!({ "ok": true }))
 }
 
 fn proxy_sub_url(local_url: &str, remote_sub: &str) -> Option<String> {
