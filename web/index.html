@@ -63,8 +63,12 @@ h1,h2,h3{margin:0;font-family:"Space Grotesk",Inter,system-ui,sans-serif}
 .handle{align-self:center;width:40px;height:5px;border-radius:3px;background:#3A4050}
 .label{font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.04em;text-transform:uppercase;margin-bottom:10px}
 .rel{display:flex;flex-direction:column;gap:8px}
-.rel button{min-height:56px;padding:8px 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface2);text-align:left;display:flex;flex-direction:column;gap:2px}
-.rel button[aria-pressed="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.relbox{border:1px solid var(--line);border-radius:12px;background:var(--surface2);padding:6px 6px 8px;display:flex;flex-direction:column;gap:6px}
+.relbox[data-on="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.relbox>button{min-height:52px;padding:6px 8px;border:0;background:none;color:inherit;text-align:left;display:flex;flex-direction:column;gap:2px;border-radius:8px}
+.relbox>button:disabled{opacity:.5}
+.relbox .chips{padding:0 8px}
+.relbox .chip{background:var(--surface);min-width:0}
 .rel .a{font-weight:600;font-size:15px}
 .rel .b{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .toast{position:fixed;left:16px;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));max-width:480px;margin:0 auto;padding:14px 16px;border-radius:14px;background:#262B36;border:1px solid var(--line);font-size:15px;z-index:20}
@@ -279,7 +283,10 @@ async function viewTitle(id, qs) {
 
 // ---------- play options sheet ----------
 async function openSheet(d, season, episode) {
-  const st = { rel: [], sel: 0, subs: [], sub: null, player: S.players[0] ? S.players[0].key : "" };
+  const st = { subject: d.id, rel: [], r: 0, m: 0, subs: [], sub: null, player: S.players[0] ? S.players[0].key : "" };
+  const dubs = [];
+  for (const x of d.dubs || []) if (x.id && !dubs.some((y) => y.id === x.id)) dubs.push({ id: x.id, name: x.label || x.language || "Language" });
+  if (dubs.length && !dubs.some((x) => x.id === d.id)) dubs.unshift({ id: d.id, name: "Original" });
   const body = h("div", { style: "display:flex;flex-direction:column;gap:18px" });
   const backdrop = h("div", { class: "backdrop" });
   const title = season || episode ? d.title + " · S" + season + " E" + episode : d.title;
@@ -292,14 +299,33 @@ async function openSheet(d, season, episode) {
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
   document.body.append(backdrop);
 
+  function serverName(m, i) { return "Server " + (i + 1) + (m.label && m.label !== "Direct" ? " · " + m.label : ""); }
+
   function draw() {
     body.replaceChildren();
-    const playable = st.rel.filter((r) => r.playable);
-    body.append(h("div", null, h("div", { class: "label" }, "Quality"),
-      h("div", { class: "rel" }, st.rel.map((r, i) =>
-        h("button", { "aria-pressed": String(i === st.sel), disabled: r.playable ? null : true, onclick: () => { st.sel = i; draw(); } },
-          h("span", { class: "a" }, [r.quality || "Unknown", r.language, fmtSize(r.size)].filter(Boolean).join(" · ")),
-          h("span", { class: "b" }, r.name))))));
+    if (dubs.length > 1) {
+      body.append(h("div", null, h("div", { class: "label" }, "Language"),
+        h("div", { class: "chips" }, dubs.map((x) => h("button", { class: "chip", "aria-pressed": String(st.subject === x.id), onclick: () => { st.subject = x.id; load(); } }, x.name)))));
+    }
+    const groups = new Map();
+    st.rel.forEach((r, i) => { const k = r.quality || "Other"; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(i); });
+    const keys = [...groups.keys()].sort((a, b) => qualityNum(b) - qualityNum(a));
+    for (const k of keys) {
+      const ids = groups.get(k);
+      body.append(h("div", null,
+        h("div", { class: "label" }, k + " · " + ids.length + (ids.length === 1 ? " link" : " links")),
+        h("div", { class: "rel" }, ids.map((i) => {
+          const r = st.rel[i];
+          const on = st.r === i;
+          const head = h("button", { "aria-pressed": String(on), disabled: r.playable ? null : true, onclick: () => { st.r = i; st.m = 0; draw(); } },
+            h("span", { class: "a" }, [r.language, fmtSize(r.size), r.codec].filter(Boolean).join(" · ") || "Link " + (r.index + 1)),
+            h("span", { class: "b" }, r.name));
+          const multi = r.mirrors.length > 1;
+          const chips = multi ? h("div", { class: "chips", role: "group", "aria-label": "Servers" }, r.mirrors.map((m, mi) =>
+            h("button", { class: "chip", disabled: r.playable ? null : true, "aria-pressed": String(on && st.m === mi), onclick: () => { st.r = i; st.m = mi; draw(); } }, serverName(m, mi)))) : null;
+          return h("div", { class: "relbox", "data-on": String(on) }, head, chips);
+        }))));
+    }
     if (st.subs.length) {
       body.append(h("div", null, h("div", { class: "label" }, "Subtitles"),
         h("div", { class: "chips" }, [h("button", { class: "chip", "aria-pressed": String(st.sub === null), onclick: () => { st.sub = null; draw(); } }, "Off")]
@@ -309,11 +335,13 @@ async function openSheet(d, season, episode) {
       body.append(h("div", null, h("div", { class: "label" }, "Play with"),
         h("div", { class: "chips" }, S.players.map((p) => h("button", { class: "chip", "aria-pressed": String(st.player === p.key), onclick: () => { st.player = p.key; draw(); } }, p.label)))));
     }
-    const go = h("button", { class: "btn primary", style: "width:100%", disabled: playable.length ? null : true }, icon(I.play, 16), "Play");
+    const cur = st.rel[st.r];
+    const ok = !!cur && cur.playable;
+    const go = h("button", { class: "btn primary", style: "width:100%", disabled: ok ? null : true }, icon(I.play, 16), "Play");
     go.addEventListener("click", async () => {
       go.disabled = true;
       try {
-        const r = await api("/api/play", { id: d.id, season: season, episode: episode, release: st.rel[st.sel].index, subtitle: st.sub, player: st.player });
+        const r = await api("/api/play", { id: st.subject, season: season, episode: episode, release: cur.index, mirror: st.m, subtitle: st.sub, player: st.player });
         toast("Opening in " + r.player + "…");
         close();
       } catch (e) { toast(e.message, true); go.disabled = false; }
@@ -321,19 +349,25 @@ async function openSheet(d, season, episode) {
     body.append(go);
   }
 
-  body.append(h("div", { class: "skeleton" }), h("div", { class: "skeleton" }));
-  try {
-    const data = await api("/api/streams?id=" + encodeURIComponent(d.id) + "&season=" + season + "&episode=" + episode);
-    st.rel = data.releases;
-    if (!st.rel.length) { body.replaceChildren(h("div", { class: "empty" }, "No streams found for this title.")); return; }
-    let best = -1, bestQ = -1;
-    st.rel.forEach((r, i) => { if (r.playable && qualityNum(r.quality) > bestQ) { best = i; bestQ = qualityNum(r.quality); } });
-    st.sel = best >= 0 ? best : 0;
-    draw();
-    api("/api/subtitles?id=" + encodeURIComponent(d.id) + "&season=" + season + "&episode=" + episode + "&release=" + st.rel[st.sel].index)
-      .then((r) => { st.subs = r.subtitles; const en = st.subs.find((s) => /english/i.test(s.name)); if (en) st.sub = en.index; draw(); })
-      .catch(() => {});
-  } catch (e) { body.replaceChildren(h("div", { class: "err" }, e.message)); }
+  async function load() {
+    st.rel = []; st.r = 0; st.m = 0; st.subs = []; st.sub = null;
+    body.replaceChildren(h("div", { class: "skeleton" }), h("div", { class: "skeleton" }));
+    const subject = st.subject;
+    try {
+      const data = await api("/api/streams?id=" + encodeURIComponent(subject) + "&season=" + season + "&episode=" + episode);
+      if (subject !== st.subject) return;
+      st.rel = data.releases;
+      if (!st.rel.length) { body.replaceChildren(h("div", { class: "empty" }, "No streams found for this title.")); return; }
+      let best = -1, bestQ = -1;
+      st.rel.forEach((r, i) => { if (r.playable && qualityNum(r.quality) > bestQ) { best = i; bestQ = qualityNum(r.quality); } });
+      st.r = best >= 0 ? best : 0;
+      draw();
+      api("/api/subtitles?id=" + encodeURIComponent(subject) + "&season=" + season + "&episode=" + episode + "&release=" + st.rel[st.r].index)
+        .then((r) => { if (subject !== st.subject) return; st.subs = r.subtitles; const en = st.subs.find((s) => /english/i.test(s.name)); if (en) st.sub = en.index; draw(); })
+        .catch(() => {});
+    } catch (e) { if (subject === st.subject) body.replaceChildren(h("div", { class: "err" }, e.message)); }
+  }
+  load();
 }
 
 // ---------- router ----------
