@@ -400,6 +400,11 @@ async fn details(state: &Arc<ApiState>, req: &Request) -> Reply {
         "poster": d.poster_url,
         "seasons": seasons,
         "favorite": favorite,
+        "dubs": d.dubs.iter().map(|dub| json!({
+            "id": dub.subject_id,
+            "language": dub.language,
+            "label": dub.label,
+        })).collect::<Vec<_>>(),
     }))
 }
 
@@ -424,6 +429,10 @@ async fn streams(state: &Arc<ApiState>, req: &Request) -> Reply {
                         "language": r.language,
                         "size": r.size_bytes,
                         "playable": !r.mirrors.is_empty(),
+                        "mirrors": r.mirrors.iter().enumerate().map(|(i, m)| json!({
+                            "index": i,
+                            "label": m.label,
+                        })).collect::<Vec<_>>(),
                     })
                 })
                 .collect();
@@ -559,7 +568,12 @@ async fn play(state: &Arc<ApiState>, req: &Request) -> Reply {
     let Some(release) = releases.get(release_index) else {
         return json_err(422, "That quality is no longer available. Reload the list.");
     };
-    let Some(mirror) = release.mirrors.first() else {
+    let mirror_index = body.get("mirror").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let Some(mirror) = release
+        .mirrors
+        .get(mirror_index)
+        .or_else(|| release.mirrors.first())
+    else {
         return json_err(422, "No playable link was found for this quality.");
     };
     let url = mirror.resolver_url.clone();
