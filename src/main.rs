@@ -118,11 +118,7 @@ enum Cli {
         sub_url: Option<String>,
         max_height: Option<u64>,
     },
-    Serve {
-        port: u16,
-        lan: bool,
-        pin: Option<String>,
-    },
+    Serve(moviebox_tui::api::ServeOptions),
     Run,
 }
 
@@ -180,20 +176,29 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 return Ok(Cli::Uninstall { purge, yes });
             }
             "serve" => {
-                let mut port: u16 = 8787;
-                let mut lan = false;
-                let mut pin: Option<String> = None;
+                let mut opts = moviebox_tui::api::ServeOptions::default();
                 let mut rest = args[i + 1..].iter();
                 while let Some(arg) = rest.next() {
                     match arg.as_str() {
                         "--port" | "-p" => {
-                            port = rest
+                            opts.port = rest
                                 .next()
                                 .and_then(|v| v.parse::<u16>().ok())
                                 .filter(|&p| p > 0)
                                 .ok_or_else(|| "--port requires a number (1-65535)".to_string())?;
                         }
-                        "--lan" => lan = true,
+                        "--lan" => opts.lan = true,
+                        "--tunnel" => opts.tunnel = true,
+                        "--public-host" => {
+                            let host = rest
+                                .next()
+                                .and_then(|v| moviebox_tui::api::normalize_host(v))
+                                .ok_or_else(|| {
+                                    "--public-host requires a host name such as my-phone.example.com"
+                                        .to_string()
+                                })?;
+                            opts.public_host = Some(host);
+                        }
                         "--pin" => {
                             let value = rest
                                 .next()
@@ -204,15 +209,27 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                                 .ok_or_else(|| {
                                     "--pin requires 4 to 32 letters or digits".to_string()
                                 })?;
-                            pin = Some(value.clone());
+                            opts.pin = Some(value.clone());
                         }
                         other => return Err(format!("unexpected argument: {other}")),
                     }
                 }
-                if pin.is_some() && !lan {
-                    return Err("--pin only works together with --lan".to_string());
+                if opts.pin.is_some() && !opts.protected() {
+                    return Err(
+                        "--pin only works together with --lan, --tunnel or --public-host"
+                            .to_string(),
+                    );
                 }
-                return Ok(Cli::Serve { port, lan, pin });
+                if opts.internet()
+                    && let Some(pin) = &opts.pin
+                    && pin.len() < 8
+                {
+                    return Err(
+                        "--pin needs at least 8 letters or digits when the app is reachable from the internet"
+                            .to_string(),
+                    );
+                }
+                return Ok(Cli::Serve(opts));
             }
             "-v" | "-V" | "--version" => {
                 if let Some(extra) = args.get(i + 1) {
@@ -226,7 +243,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     Ok(Cli::Run)
 }
 
-const USAGE_HINT: &str = "Usage: moviebox-tui [--help|--version|--doctor|update|serve [--port N] [--lan [--pin CODE]]|uninstall [--purge] [--yes]]";
+const USAGE_HINT: &str = "Usage: moviebox-tui [--help|--version|--doctor|update|serve [--port N] [--lan] [--tunnel] [--public-host HOST] [--pin CODE]|uninstall [--purge] [--yes]]";
 
 async fn run_update() -> bool {
     use std::io::Write as _;
@@ -535,9 +552,10 @@ async fn main() -> std::io::Result<()> {
             moviebox_tui::proxy::run_sidecar(target_url, sub_url, max_height).await;
             return Ok(());
         }
-        Ok(Cli::Serve { port, lan, pin }) => {
+        Ok(Cli::Serve(opts)) => {
             moviebox_tui::logging::init();
-            if let Err(e) = moviebox_tui::api::serve(port, lan, pin).await {
+            let port = opts.port;
+            if let Err(e) = moviebox_tui::api::serve(opts).await {
                 eprintln!("error: could not start the phone server on port {port}: {e}");
                 std::process::exit(1);
             }
@@ -552,7 +570,7 @@ async fn main() -> std::io::Result<()> {
             println!("COMMANDS:");
             println!("    update             Check for, download, and install the latest release");
             println!(
-                "    serve [--port N] [--lan [--pin CODE]]   Start the touch web UI (default port 8787); --lan lets a laptop on the same Wi-Fi use it with a PIN"
+                "    serve [--port N] [--lan] [--tunnel] [--public-host HOST] [--pin CODE]   Start the touch web UI (default port 8787). --lan: laptops on the same Wi-Fi. --tunnel: reachable from any network through a free Cloudflare link. Both use a PIN"
             );
             println!("    uninstall          Remove this binary [--purge] [--yes]\n");
             println!("OPTIONS:");
@@ -691,41 +709,32 @@ mod tests {
             })
         ));
         assert!(parse_cli(&args(&["uninstall", "--bogus"])).is_err());
-        assert!(matches!(
-            parse_cli(&args(&["serve"])),
-            Ok(Cli::Serve {
-                port: 8787,
-                lan: false,
-                pin: None
-            })
-        ));
-        assert!(matches!(
-            parse_cli(&args(&["serve", "--port", "9000"])),
-            Ok(Cli::Serve {
-                port: 9000,
-                lan: false,
-                pin: None
-            })
-        ));
+        let serve = |extra: &[&str]| {
+            let mut v = vec!["serve"];
+            v.extend_from_slice(extra);
+            match parse_cli(&args(&v)) {
+                Ok(Cli::Serve(o)) => Some(o),
+                _ => None,
+            }
+        };
+        let o = serve(&[]).unwrap();
+        assert!(o.port == 8787 && !o.lan && !o.tunnel && o.pin.is_none());
+        assert_eq!(serve(&["--port", "9000"]).unwrap().port, 9000);
         assert!(parse_cli(&args(&["serve", "--port"])).is_err());
-        assert!(matches!(
-            parse_cli(&args(&["serve", "--lan"])),
-            Ok(Cli::Serve {
-                lan: true,
-                pin: None,
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse_cli(&args(&["serve", "--lan", "--pin", "123456"])),
-            Ok(Cli::Serve {
-                lan: true,
-                pin: Some(_),
-                ..
-            })
-        ));
-        assert!(parse_cli(&args(&["serve", "--pin", "123456"])).is_err());
-        assert!(parse_cli(&args(&["serve", "--lan", "--pin", "1"])).is_err());
+        assert!(serve(&["--lan"]).unwrap().lan);
+        assert_eq!(
+            serve(&["--lan", "--pin", "123456"]).unwrap().pin.as_deref(),
+            Some("123456")
+        );
+        assert!(serve(&["--pin", "123456"]).is_none());
+        assert!(serve(&["--lan", "--pin", "1"]).is_none());
+        // Internet-facing modes need a longer PIN.
+        assert!(serve(&["--tunnel", "--pin", "1234"]).is_none());
+        assert!(serve(&["--tunnel", "--pin", "12345678"]).is_some());
+        assert!(serve(&["--tunnel"]).unwrap().internet());
+        let o = serve(&["--public-host", "https://My.Phone.example.com/"]).unwrap();
+        assert_eq!(o.public_host.as_deref(), Some("my.phone.example.com"));
+        assert!(serve(&["--public-host"]).is_none());
         assert!(parse_cli(&args(&["serve", "--bogus"])).is_err());
     }
 }

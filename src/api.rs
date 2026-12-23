@@ -23,6 +23,18 @@ use crate::providers::{
 use crate::service::MovieBoxService;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const MANIFEST: &str = r##"{"name":"MovieBox","short_name":"MovieBox","description":"Search, play and download movies and series","start_url":"/","scope":"/","display":"standalone","orientation":"any","background_color":"#0A0C12","theme_color":"#0A0C12","icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/icon-maskable.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##;
+/// Network-first app shell: always loads the newest page, and shows the last copy if the
+/// server is not reachable. API calls are never cached.
+const SW_JS: &str = r##"const C="mb-shell-v1";
+self.addEventListener("install",()=>self.skipWaiting());
+self.addEventListener("activate",e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))).then(()=>self.clients.claim())));
+self.addEventListener("fetch",e=>{const r=e.request;if(r.mode!=="navigate")return;
+e.respondWith(fetch(r).then(res=>{if(res.ok){const copy=res.clone();caches.open(C).then(c=>c.put("/",copy));}return res;})
+.catch(()=>caches.match("/").then(m=>m||new Response("The MovieBox server is not running. Start it in Termux, then reload.",{status:503,headers:{"Content-Type":"text/plain"}}))));});"##;
+static ICON_192: &[u8] = include_bytes!("../web/icon-192.png");
+static ICON_512: &[u8] = include_bytes!("../web/icon-512.png");
+static ICON_MASKABLE: &[u8] = include_bytes!("../web/icon-maskable.png");
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const HOME_TAB_ID: &str = "2";
 
@@ -39,11 +51,90 @@ struct ApiState {
     /// PIN for other devices on the Wi-Fi (set only when started with `--lan`).
     pin: Option<String>,
     sessions: Mutex<HashSet<String>>,
-    /// (failed attempts, locked until)
-    login_guard: Mutex<(u32, Option<std::time::Instant>)>,
+    login_guard: Mutex<LoginGuard>,
+    /// Host names (besides IP addresses) other devices may use, e.g. the tunnel's address.
+    public_hosts: Mutex<Vec<String>>,
+    /// True when reachable from the internet: longer lockouts.
+    strict: bool,
     links: Mutex<Vec<(String, Link)>>,
     /// Resolved 4KHDHub file links, kept briefly so Play then Download (or a retry) is instant.
     resolved: Mutex<HashMap<String, (std::time::Instant, Resolved)>>,
+}
+
+#[derive(Default)]
+struct LoginGuard {
+    /// Per client: (failed attempts, locked until)
+    per_client: HashMap<String, (u32, Option<std::time::Instant>)>,
+    recent_fails: Vec<std::time::Instant>,
+    global_lock: Option<std::time::Instant>,
+}
+
+/// How the server was started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServeOptions {
+    pub port: u16,
+    /// Let other devices on the same Wi-Fi connect.
+    pub lan: bool,
+    /// Open a free Cloudflare quick tunnel so any network can connect.
+    pub tunnel: bool,
+    /// A host name you already forward to this server (Tailscale Funnel, ngrok, your own domain).
+    pub public_host: Option<String>,
+    pub pin: Option<String>,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        Self {
+            port: 8787,
+            lan: false,
+            tunnel: false,
+            public_host: None,
+            pin: None,
+        }
+    }
+}
+
+impl ServeOptions {
+    /// Anyone other than the phone itself may connect, so a PIN is required.
+    pub fn protected(&self) -> bool {
+        self.lan || self.internet()
+    }
+    pub fn internet(&self) -> bool {
+        self.tunnel || self.public_host.is_some()
+    }
+}
+
+/// "https://My.Host.com:443/path" -> "my.host.com". None if it is not a plain host name.
+pub fn normalize_host(input: &str) -> Option<String> {
+    let t = input.trim().to_ascii_lowercase();
+    let t = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+        .unwrap_or(&t);
+    let t = t.split(['/', '?', '#']).next().unwrap_or("");
+    let t = t
+        .rsplit_once(':')
+        .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()))
+        .map_or(t, |(h, _)| h);
+    let ok = !t.is_empty()
+        && t.len() <= 253
+        && t.contains('.')
+        && t.split('.')
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    ok.then(|| t.to_string())
+}
+
+/// Finds the address cloudflared prints when its quick tunnel is ready.
+fn extract_tunnel_url(line: &str) -> Option<String> {
+    line.split_whitespace().find_map(|token| {
+        let host = token.strip_prefix("https://")?;
+        (host.ends_with(".trycloudflare.com")
+            && host != "api.trycloudflare.com"
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+        .then(|| host.to_string())
+    })
 }
 
 /// A one-off stream/file link handed to another device (laptop browser or player).
@@ -112,18 +203,30 @@ struct Request {
     cookie: String,
     /// True for the phone itself (loopback) and for anyone holding a valid PIN session.
     trusted: bool,
-    /// True when the request comes from another device (not loopback).
+    /// True when the request comes from another device: a non-loopback address, or a
+    /// tunnel/proxy running on this phone (it adds forwarding headers).
     remote: bool,
+    /// Forwarding headers were present (the request came through a tunnel or proxy).
+    proxied: bool,
+    /// The visitor used https (seen through the tunnel).
+    https: bool,
+    /// Who is asking, for PIN attempt limits.
+    client: String,
     body: Vec<u8>,
 }
 
-pub async fn serve(port: u16, lan: bool, pin: Option<String>) -> std::io::Result<()> {
-    let bind_addr = if lan { "0.0.0.0" } else { "127.0.0.1" };
+pub async fn serve(opts: ServeOptions) -> std::io::Result<()> {
+    let port = opts.port;
+    let bind_addr = if opts.lan { "0.0.0.0" } else { "127.0.0.1" };
     let listener = TcpListener::bind((bind_addr, port)).await?;
-    let pin = if lan {
-        Some(pin.unwrap_or_else(|| {
+    let pin = if opts.protected() {
+        Some(opts.pin.clone().unwrap_or_else(|| {
             use rand::RngExt;
-            format!("{:06}", rand::rng().random_range(0..1_000_000u32))
+            if opts.internet() {
+                format!("{:010}", rand::rng().random_range(0..10_000_000_000u64))
+            } else {
+                format!("{:06}", rand::rng().random_range(0..1_000_000u32))
+            }
         }))
     } else {
         None
@@ -138,25 +241,40 @@ pub async fn serve(port: u16, lan: bool, pin: Option<String>) -> std::io::Result
         next_job: AtomicU64::new(1),
         pin: pin.clone(),
         sessions: Mutex::new(HashSet::new()),
-        login_guard: Mutex::new((0, None)),
+        login_guard: Mutex::new(LoginGuard::default()),
+        public_hosts: Mutex::new(opts.public_host.clone().into_iter().collect()),
+        strict: opts.internet(),
         links: Mutex::new(Vec::new()),
         resolved: Mutex::new(HashMap::new()),
     });
     println!("MovieBox phone app is running.");
     println!("On this phone, open http://127.0.0.1:{port} in Chrome.");
-    if let Some(pin) = &pin {
+    if opts.lan {
         match lan_ip() {
-            Some(ip) => println!("On a laptop or PC on the same Wi-Fi, open http://{ip}:{port}"),
-            None => println!(
-                "On a laptop or PC on the same Wi-Fi, open http://<this phone's Wi-Fi address>:{port}"
-            ),
+            Some(ip) => println!("Same Wi-Fi: open http://{ip}:{port}"),
+            None => println!("Same Wi-Fi: open http://<this phone's Wi-Fi address>:{port}"),
         }
+    }
+    if let Some(host) = &opts.public_host {
+        println!("Your own address: https://{host}  (forward it to http://127.0.0.1:{port})");
+    }
+    if let Some(pin) = &pin {
         println!("PIN for other devices: {pin}");
-        println!(
-            "Anyone on your Wi-Fi who has the PIN can use this app. Stop it with Ctrl+C when done."
-        );
+        if opts.internet() {
+            println!(
+                "Anyone who has the link and the PIN can use this app from anywhere. Share them only with people you trust. Stop it with Ctrl+C when done."
+            );
+        } else {
+            println!(
+                "Anyone on your Wi-Fi who has the PIN can use this app. Stop it with Ctrl+C when done."
+            );
+        }
     } else {
         println!("Press Ctrl+C to stop.");
+    }
+    if opts.tunnel {
+        println!("Starting the internet link (this takes a few seconds)...");
+        tokio::spawn(run_tunnel(state.clone(), port));
     }
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -169,6 +287,52 @@ pub async fn serve(port: u16, lan: bool, pin: Option<String>) -> std::io::Result
     }
 }
 
+/// Runs `cloudflared` (a free Cloudflare quick tunnel) and allows the address it reports.
+async fn run_tunnel(state: Arc<ApiState>, port: u16) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = match tokio::process::Command::new("cloudflared")
+        .args(["tunnel", "--no-autoupdate", "--url"])
+        .arg(format!("http://127.0.0.1:{port}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "Internet link NOT started: cloudflared is not installed. In Termux run: pkg install cloudflared"
+            );
+            return;
+        }
+        Err(err) => {
+            println!("Internet link NOT started: {err}");
+            return;
+        }
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return;
+    };
+    let mut lines = BufReader::new(stderr).lines();
+    let mut announced = false;
+    while let Ok(Some(line)) = lines.next_line().await {
+        log::debug!("cloudflared: {line}");
+        if !announced && let Some(host) = extract_tunnel_url(&line) {
+            if let Ok(mut hosts) = state.public_hosts.lock() {
+                hosts.push(host.clone());
+            }
+            announced = true;
+            println!();
+            println!("Open this on any device, on any network:");
+            println!("    https://{host}");
+            println!("Then enter the PIN above. This address changes every time you start.");
+        }
+    }
+    println!("The internet link has stopped. Restart the server to get a new one.");
+    let _ = child.wait().await;
+}
+
 /// The address other devices on the same Wi-Fi would use to reach this phone.
 fn lan_ip() -> Option<std::net::IpAddr> {
     // Connecting a UDP socket sends nothing; it only asks the OS which address it would use.
@@ -179,14 +343,22 @@ fn lan_ip() -> Option<std::net::IpAddr> {
 }
 
 /// Host header rules. The phone itself uses 127.0.0.1/localhost. Other devices must use a
-/// plain IP address (never a name), which blocks DNS-rebinding tricks from web pages.
-fn host_allowed(host: &str, port: u16, remote: bool) -> bool {
+/// plain IP address or the one tunnel/public name you allowed (never any other name), which
+/// blocks DNS-rebinding tricks from web pages.
+fn host_allowed(host: &str, port: u16, remote: bool, public: &[String]) -> bool {
     let local = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     if local.iter().any(|h| h.eq_ignore_ascii_case(host)) {
         return true;
     }
     if !remote {
         return false;
+    }
+    let name = host
+        .rsplit_once(':')
+        .filter(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        .map_or(host, |(n, _)| n);
+    if public.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+        return true;
     }
     host.parse::<std::net::SocketAddr>()
         .is_ok_and(|addr| addr.port() == port)
@@ -216,8 +388,16 @@ async fn handle(
             return write_reply(&mut stream, json_err(400, "Bad request")).await;
         }
     };
-    request.remote = !peer.ip().is_loopback();
-    if !host_allowed(&request.host, port, request.remote) {
+    request.remote = !peer.ip().is_loopback() || request.proxied;
+    if request.client.is_empty() {
+        request.client = peer.ip().to_string();
+    }
+    let public_hosts = state
+        .public_hosts
+        .lock()
+        .map(|h| h.clone())
+        .unwrap_or_default();
+    if !host_allowed(&request.host, port, request.remote, &public_hosts) {
         return write_reply(&mut stream, json_err(403, "Forbidden host")).await;
     }
     if request.method == "POST" && !request.has_ui_header {
@@ -230,7 +410,17 @@ async fn handle(
     if p.starts_with("/s/") || p.starts_with("/sub/") {
         return serve_link(&mut stream, &state, &request).await;
     }
-    let open = matches!(p, "/" | "/index.html" | "/api/auth" | "/api/login");
+    let open = matches!(
+        p,
+        "/" | "/index.html"
+            | "/api/auth"
+            | "/api/login"
+            | "/manifest.webmanifest"
+            | "/sw.js"
+            | "/icon-192.png"
+            | "/icon-512.png"
+            | "/icon-maskable.png"
+    );
     if !request.trusted && !open {
         return write_reply(&mut stream, json_err(401, "pin_required")).await;
     }
@@ -246,14 +436,29 @@ fn login(state: &Arc<ApiState>, req: &Request) -> (Reply, Option<String>) {
     let Some(pin) = state.pin.as_deref() else {
         return (json_ok(json!({ "ok": true })), None);
     };
-    if let Ok(guard) = state.login_guard.lock()
-        && let Some(until) = guard.1
-        && until > std::time::Instant::now()
-    {
-        return (
-            json_err(429, "Too many wrong PINs. Wait a minute and try again."),
-            None,
-        );
+    let now = std::time::Instant::now();
+    if let Ok(guard) = state.login_guard.lock() {
+        if guard.global_lock.is_some_and(|until| until > now) {
+            return (
+                json_err(
+                    429,
+                    "Too many wrong PINs from many places. Try again in a few minutes.",
+                ),
+                None,
+            );
+        }
+        if let Some((_, Some(until))) = guard.per_client.get(&req.client)
+            && *until > now
+        {
+            let mins = (until.duration_since(now).as_secs() / 60) + 1;
+            return (
+                json_err(
+                    429,
+                    format!("Too many wrong PINs. Wait about {mins} min and try again."),
+                ),
+                None,
+            );
+        }
     }
     let given = serde_json::from_slice::<Value>(&req.body)
         .ok()
@@ -271,16 +476,33 @@ fn login(state: &Arc<ApiState>, req: &Request) -> (Reply, Option<String>) {
             == 0;
     if !ok {
         if let Ok(mut guard) = state.login_guard.lock() {
-            guard.0 += 1;
-            if guard.0 >= 5 {
-                guard.0 = 0;
-                guard.1 = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+            if guard.per_client.len() > 200 {
+                guard
+                    .per_client
+                    .retain(|_, (_, until)| until.is_some_and(|u| u > now));
+            }
+            let lock_for = std::time::Duration::from_secs(if state.strict { 300 } else { 60 });
+            let entry = guard
+                .per_client
+                .entry(req.client.clone())
+                .or_insert((0, None));
+            entry.0 += 1;
+            if entry.0 >= 5 {
+                *entry = (0, Some(now + lock_for));
+            }
+            guard
+                .recent_fails
+                .retain(|t| now.duration_since(*t).as_secs() < 600);
+            guard.recent_fails.push(now);
+            if guard.recent_fails.len() >= 40 {
+                guard.recent_fails.clear();
+                guard.global_lock = Some(now + std::time::Duration::from_secs(600));
             }
         }
         return (json_err(401, "Wrong PIN."), None);
     }
     if let Ok(mut guard) = state.login_guard.lock() {
-        *guard = (0, None);
+        guard.per_client.remove(&req.client);
     }
     let session = {
         use rand::RngExt;
@@ -292,10 +514,11 @@ fn login(state: &Arc<ApiState>, req: &Request) -> (Reply, Option<String>) {
         }
         sessions.insert(session.clone());
     }
+    let secure = if req.https { "; Secure" } else { "" };
     (
         json_ok(json!({ "ok": true })),
         Some(format!(
-            "mb_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"
+            "mb_session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}"
         )),
     )
 }
@@ -328,6 +551,9 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut has_ui_header = false;
     let mut range = None;
     let mut cookie = String::new();
+    let mut proxied = false;
+    let mut https = false;
+    let mut client = String::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim().to_ascii_lowercase();
@@ -338,6 +564,35 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
                 "x-moviebox-ui" => has_ui_header = value == "1",
                 "range" => range = Some(value.to_string()),
                 "cookie" => cookie = value.to_string(),
+                // Added by tunnels and reverse proxies. A request that carries any of them did
+                // not come from this phone, even though it arrives on 127.0.0.1.
+                "cf-connecting-ip" => {
+                    proxied = true;
+                    client = value.to_string();
+                }
+                "x-forwarded-for" => {
+                    proxied = true;
+                    if client.is_empty() {
+                        client = value.split(',').next().unwrap_or("").trim().to_string();
+                    }
+                }
+                "x-real-ip" => {
+                    proxied = true;
+                    if client.is_empty() {
+                        client = value.to_string();
+                    }
+                }
+                "x-forwarded-proto" => {
+                    proxied = true;
+                    https |= value.to_ascii_lowercase().contains("https");
+                }
+                "cf-visitor" => {
+                    proxied = true;
+                    https |= value.to_ascii_lowercase().contains("https");
+                }
+                "forwarded" | "x-forwarded-host" | "cf-ray" | "tailscale-user-login" => {
+                    proxied = true
+                }
                 _ => {}
             }
         }
@@ -374,6 +629,9 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
         cookie,
         trusted: false,
         remote: false,
+        proxied,
+        https,
+        client,
         body,
     })
 }
@@ -453,6 +711,19 @@ async fn route(state: &Arc<ApiState>, req: &Request) -> Reply {
             "text/html; charset=utf-8",
             INDEX_HTML.as_bytes().to_vec(),
         ),
+        ("GET", "/manifest.webmanifest") => (
+            200,
+            "application/manifest+json",
+            MANIFEST.as_bytes().to_vec(),
+        ),
+        ("GET", "/sw.js") => (
+            200,
+            "text/javascript; charset=utf-8",
+            SW_JS.as_bytes().to_vec(),
+        ),
+        ("GET", "/icon-192.png") => (200, "image/png", ICON_192.to_vec()),
+        ("GET", "/icon-512.png") => (200, "image/png", ICON_512.to_vec()),
+        ("GET", "/icon-maskable.png") => (200, "image/png", ICON_MASKABLE.to_vec()),
         ("GET", "/api/health") => health(req),
         ("GET", "/api/auth") => json_ok(json!({
             "required": state.pin.is_some() && req.remote,
@@ -1876,7 +2147,9 @@ mod tests {
             next_job: AtomicU64::new(1),
             pin: pin.map(str::to_string),
             sessions: Mutex::new(HashSet::new()),
-            login_guard: Mutex::new((0, None)),
+            login_guard: Mutex::new(LoginGuard::default()),
+            public_hosts: Mutex::new(Vec::new()),
+            strict: false,
             links: Mutex::new(Vec::new()),
             resolved: Mutex::new(HashMap::new()),
         })
@@ -2031,6 +2304,9 @@ mod tests {
             cookie: String::new(),
             trusted: false,
             remote: true,
+            proxied: false,
+            https: false,
+            client: "203.0.113.9".into(),
             body: serde_json::to_vec(&json!({ "pin": pin })).unwrap(),
         };
         for _ in 0..5 {
@@ -2038,7 +2314,7 @@ mod tests {
         }
         // Locked out now, even for the right PIN.
         assert_eq!(login(&state, &mk("123456")).0.0, 429);
-        *state.login_guard.lock().unwrap() = (0, None);
+        *state.login_guard.lock().unwrap() = LoginGuard::default();
         let (reply, cookie) = login(&state, &mk("123456"));
         assert_eq!(reply.0, 200);
         let cookie = cookie.expect("session cookie");
@@ -2050,13 +2326,98 @@ mod tests {
 
     #[test]
     fn host_rules_block_names_for_remote_devices() {
-        assert!(host_allowed("127.0.0.1:8787", 8787, false));
-        assert!(host_allowed("localhost:8787", 8787, true));
-        assert!(host_allowed("192.168.1.20:8787", 8787, true));
-        assert!(!host_allowed("192.168.1.20:8787", 8787, false));
-        assert!(!host_allowed("evil.example.com:8787", 8787, true));
-        assert!(!host_allowed("192.168.1.20:9999", 8787, true));
-        assert!(!host_allowed("192.168.1.20", 8787, true));
+        let none: Vec<String> = Vec::new();
+        assert!(host_allowed("127.0.0.1:8787", 8787, false, &none));
+        assert!(host_allowed("localhost:8787", 8787, true, &none));
+        assert!(host_allowed("192.168.1.20:8787", 8787, true, &none));
+        assert!(!host_allowed("192.168.1.20:8787", 8787, false, &none));
+        assert!(!host_allowed("evil.example.com:8787", 8787, true, &none));
+        assert!(!host_allowed("192.168.1.20:9999", 8787, true, &none));
+        assert!(!host_allowed("192.168.1.20", 8787, true, &none));
+        // Only the allowed public name works, and only for remote requests.
+        let public = vec!["abc-def.trycloudflare.com".to_string()];
+        assert!(host_allowed(
+            "abc-def.trycloudflare.com",
+            8787,
+            true,
+            &public
+        ));
+        assert!(host_allowed(
+            "ABC-DEF.trycloudflare.com:443",
+            8787,
+            true,
+            &public
+        ));
+        assert!(!host_allowed(
+            "abc-def.trycloudflare.com",
+            8787,
+            false,
+            &public
+        ));
+        assert!(!host_allowed("evil.trycloudflare.com", 8787, true, &public));
+    }
+
+    #[test]
+    fn tunnel_url_is_found_in_cloudflared_output() {
+        let line = "2026-12-23T09:00:00Z INF |  https://quiet-river-1234.trycloudflare.com                |";
+        assert_eq!(
+            extract_tunnel_url(line).as_deref(),
+            Some("quiet-river-1234.trycloudflare.com")
+        );
+        assert_eq!(
+            extract_tunnel_url("Requesting new quick Tunnel on trycloudflare.com..."),
+            None
+        );
+        assert_eq!(
+            extract_tunnel_url("see https://api.trycloudflare.com for help"),
+            None
+        );
+        assert_eq!(
+            extract_tunnel_url("https://evil.com/x.trycloudflare.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn public_host_names_are_cleaned_up() {
+        assert_eq!(
+            normalize_host("https://My.Phone.example.com:443/x").as_deref(),
+            Some("my.phone.example.com")
+        );
+        assert_eq!(
+            normalize_host("phone.ts.net").as_deref(),
+            Some("phone.ts.net")
+        );
+        assert_eq!(normalize_host("nodots"), None);
+        assert_eq!(normalize_host("bad host.com"), None);
+        assert_eq!(normalize_host(""), None);
+    }
+
+    #[test]
+    fn tunnel_requests_on_loopback_are_still_remote() {
+        // The tunnel program connects from 127.0.0.1 but adds forwarding headers.
+        let raw = b"GET /api/home HTTP/1.1\r\nHost: x.trycloudflare.com\r\nCF-Connecting-IP: 198.51.100.7\r\nX-Forwarded-Proto: https\r\n\r\n";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let client = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                c.write_all(raw).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            });
+            let (mut s, _) = l.accept().await.unwrap();
+            let req = read_request(&mut s).await.unwrap();
+            assert!(req.proxied && req.https);
+            assert_eq!(req.client, "198.51.100.7");
+            client.await.unwrap();
+        });
     }
 
     #[test]
