@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0A0C12">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="MovieBox">
 <meta name="referrer" content="no-referrer">
 <title>MovieBox</title>
 <style>
@@ -306,9 +312,18 @@ function section(title, nodes, asGrid) {
   if (!nodes.length) return null;
   return h("section", { class: "section" }, h("div", { class: "sec-head" }, h("h2", null, title)), h("div", { class: asGrid ? "grid" : "row" }, stag(nodes)));
 }
-function topBar() {
-  return h("div", { class: "top" }, h("div", { class: "brand" }, h("div", { class: "logo" }, icon(I.play, 16)), "MovieBox"));
+let installEvent = null;
+const standalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvent = e; document.querySelectorAll(".install-slot").forEach((n) => n.replaceChildren(installButton())); });
+window.addEventListener("appinstalled", () => { installEvent = null; document.querySelectorAll(".install-slot").forEach((n) => n.replaceChildren()); toast("MovieBox is installed."); });
+function installButton() {
+  if (!installEvent || standalone) return document.createDocumentFragment();
+  return h("button", { class: "btn", style: "height:40px;padding:0 16px;font-size:13px", onclick: async () => { const ev = installEvent; installEvent = null; document.querySelectorAll(".install-slot").forEach((n) => n.replaceChildren()); try { await ev.prompt(); } catch (e) { /* ignore */ } } }, icon(I.dl, 14), "Install app");
 }
+function topBar() {
+  return h("div", { class: "top" }, h("div", { class: "brand" }, h("div", { class: "logo" }, icon(I.play, 16)), "MovieBox"), h("div", { class: "install-slot" }, installButton()));
+}
+if ("serviceWorker" in navigator) window.addEventListener("load", () => { navigator.serviceWorker.register("/sw.js").catch(() => {}); });
 const TABS = [["home", "#/", "Home", I.home], ["search", "#/search", "Search", I.search], ["favs", "#/favs", "Favorites", I.heart], ["downloads", "#/downloads", "Downloads", I.dl]];
 const ind = h("span", { class: "ind", "aria-hidden": "true" }, h("i"));
 const tabNav = h("nav", { class: "tabbar", "aria-label": "Main" }, ind, TABS.map((t) => h("a", { href: t[1], "data-tab": t[0] }, icon(t[3]), t[2])));
@@ -363,7 +378,7 @@ async function viewSearch() {
   const results = h("div", { class: "section" });
   const input = h("input", { class: "search", type: "search", placeholder: "Search movies and series", "aria-label": "Search", value: S.query, autocomplete: "off", enterkeyhint: "search" });
   let timer;
-  const srcRow = h("div", { class: "chips", role: "group", "aria-label": "Source", style: "margin-bottom:14px" });
+  const srcRow = h("div", { class: "chips", role: "group", "aria-label": "Source", style: "margin:18px 2px 6px" });
   function drawSrc() {
     srcRow.replaceChildren(...SOURCES.map((x) => h("button", { class: "chip", "aria-pressed": String(S.source === x.key), onclick: () => { S.source = x.key; drawSrc(); run(); } }, x.label)));
   }
@@ -639,19 +654,75 @@ async function openSheet(d, season, episode) {
 }
 
 // ---------- laptop / PC extras ----------
+function fmtTime(t) { t = Math.max(0, Math.floor(t)); const hh = Math.floor(t / 3600), mm = Math.floor(t % 3600 / 60), ss = t % 60; return (hh ? hh + ":" + String(mm).padStart(2, "0") : mm) + ":" + String(ss).padStart(2, "0"); }
 function openPlayer(link, title) {
-  const video = h("video", { controls: "", autoplay: "", playsinline: "", preload: "metadata", style: "width:100%;max-height:60vh;background:#000;border-radius:16px" });
-  if (link.sub) video.append(h("track", { kind: "subtitles", srclang: "en", label: "Subtitles", src: link.sub, default: "" }));
+  const posKey = "mb-pos:" + link.name;
+  const savedPos = () => { try { return parseFloat(localStorage.getItem(posKey)) || 0; } catch (e) { return 0; } };
+  const savePos = (v) => { try { if (v > 10) localStorage.setItem(posKey, String(Math.floor(v))); else localStorage.removeItem(posKey); } catch (e) { /* storage unavailable */ } };
+  const video = h("video", { controls: "", autoplay: "", playsinline: "", preload: "metadata", style: "width:100%;max-height:56vh;background:#000;border-radius:16px" });
+  const trackEl = link.sub ? h("track", { kind: "subtitles", srclang: "en", label: "Subtitles", src: link.sub, default: "" }) : null;
+  if (trackEl) video.append(trackEl);
   video.src = link.url;
   const msg = h("div", { style: "font-size:13px;color:var(--muted)" }, "If the picture stays black, your browser may not support this format. Use Open in VLC or Download.");
   video.addEventListener("error", () => { msg.textContent = "This browser cannot play this file format. Use Open in VLC, or Download."; msg.style.color = "var(--danger)"; });
+
+  // resume where you stopped
+  video.addEventListener("loadedmetadata", () => {
+    const t = savedPos();
+    if (t > 10 && video.duration && t < video.duration - 30) { video.currentTime = t; toast("Resumed at " + fmtTime(t)); }
+  });
+  let lastSave = 0;
+  video.addEventListener("timeupdate", () => { const n = Date.now(); if (n - lastSave > 5000) { lastSave = n; savePos(video.currentTime); } });
+  video.addEventListener("ended", () => savePos(0));
+
+  // speed
+  const speeds = [0.75, 1, 1.25, 1.5, 2];
+  const speedRow = h("div", { class: "chips", role: "group", "aria-label": "Speed" });
+  function drawSpeed() { speedRow.replaceChildren(...speeds.map((v) => h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", "aria-pressed": String(video.playbackRate === v), onclick: () => { video.playbackRate = v; drawSpeed(); } }, v + "×"))); }
+  drawSpeed();
+
+  // subtitle delay (shifts every caption line)
+  let delay = 0, applied = 0;
+  const delayText = h("span", { style: "min-width:64px;text-align:center;font-weight:600" }, "0.0 s");
+  function syncCues() {
+    const diff = Math.round((delay - applied) * 10) / 10;
+    if (!diff) return;
+    const tr = video.textTracks && video.textTracks[0];
+    if (!tr || !tr.cues || !tr.cues.length) return;
+    for (const c of tr.cues) { c.startTime = Math.max(0, c.startTime + diff); c.endTime = Math.max(c.startTime + 0.05, c.endTime + diff); }
+    applied = delay;
+  }
+  if (trackEl) trackEl.addEventListener("load", syncCues);
+  function nudge(by) { delay = Math.round((delay + by) * 10) / 10; delayText.textContent = (delay > 0 ? "+" : "") + delay.toFixed(1) + " s"; syncCues(); }
+  const delayRow = trackEl ? h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" },
+    h("span", { class: "label", style: "margin:0 4px 0 0" }, "Subtitle delay"),
+    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", "aria-label": "Earlier", onclick: () => nudge(-0.5) }, "−0.5 s"), delayText,
+    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", "aria-label": "Later", onclick: () => nudge(0.5) }, "+0.5 s")) : null;
+
+  function skip(by) { video.currentTime = Math.max(0, Math.min((video.duration || 1e9), video.currentTime + by)); }
+  function fullscreen() { const f = video.requestFullscreen || video.webkitRequestFullscreen; if (f) f.call(video); }
+  const tools = h("div", { class: "chips" },
+    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: () => skip(-10) }, "−10 s"),
+    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: () => skip(10) }, "+10 s"),
+    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: fullscreen }, "Fullscreen"));
+
   const abs = location.origin + link.url;
   const backdrop = h("div", { class: "backdrop", style: "align-items:center;padding:16px" });
-  const stop = () => { video.pause(); video.removeAttribute("src"); video.load(); backdrop.remove(); document.removeEventListener("keydown", onKey); };
-  const onKey = (e) => { if (e.key === "Escape") stop(); };
+  const stop = () => { savePos(video.currentTime); video.pause(); video.removeAttribute("src"); video.load(); backdrop.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => {
+    if (e.key === "Escape") return stop();
+    const tag = e.target && e.target.tagName;
+    if (tag === "INPUT" || tag === "BUTTON" || tag === "A") return;
+    if (e.key === " ") { e.preventDefault(); video.paused ? video.play() : video.pause(); }
+    else if (e.key === "ArrowRight") skip(10);
+    else if (e.key === "ArrowLeft") skip(-10);
+    else if (e.key === "f" || e.key === "F") fullscreen();
+    else if (e.key === "m" || e.key === "M") video.muted = !video.muted;
+  };
   document.addEventListener("keydown", onKey);
   const panel = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": "Player", style: "border-radius:28px;border-bottom:1px solid var(--line);max-width:960px" },
     h("h2", { style: "font-size:18px;overflow-wrap:anywhere" }, title), video, msg,
+    h("div", null, h("div", { class: "label" }, "Speed"), speedRow), tools, delayRow,
     h("div", { class: "chips" },
       h("a", { class: "btn", href: link.m3u, download: "play.m3u" }, "Open in VLC"),
       h("button", { class: "btn", onclick: () => { try { navigator.clipboard.writeText(abs).then(() => toast("Link copied")); } catch (e) { window.prompt("Copy this link", abs); } } }, "Copy link"),
