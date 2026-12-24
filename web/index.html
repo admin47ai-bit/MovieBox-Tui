@@ -792,10 +792,10 @@ function openPlayer(link, title) {
   const savePos = (v) => { try { if (v > 10) localStorage.setItem(posKey, String(Math.floor(v))); else localStorage.removeItem(posKey); } catch (e) { /* storage unavailable */ } };
   const video = h("video", { controls: "", autoplay: "", playsinline: "", preload: "metadata", style: "width:100%;max-height:56vh;background:#000;border-radius:16px" });
   // "direct" plays the file as it is. "compat" plays a copy the phone converts on the fly (ffmpeg).
-  let mode = "direct", info = null, plan = null, offset = 0, total = 0, audioIndex = 0, height = 720, resumeAt = 0, seekToken = 0, autoTried = false, restarts = 0, streamUrl = "", dragging = false;
+  let mode = "direct", info = null, plan = null, offset = 0, total = 0, audioIndex = 0, height = 0, resumeAt = 0, seekToken = 0, autoTried = false, restarts = 0, streamUrl = "", dragging = false;
   const abs = () => (mode === "compat" ? offset : 0) + (video.currentTime || 0);
   const chipStyle = "min-width:0;height:40px;padding:0 14px";
-  const DEFAULT_MSG = "If the picture stays black or there is no sound, turn on Compatibility mode.";
+  const DEFAULT_MSG = "Compatibility Mode starts automatically. Audio is converted to AAC for browser playback.";
   const msg = h("div", { style: "font-size:13px;color:var(--muted)" }, DEFAULT_MSG);
   const say = (t, bad) => { msg.textContent = t; msg.style.color = bad ? "var(--danger)" : "var(--muted)"; };
 
@@ -823,7 +823,8 @@ function openPlayer(link, title) {
     video.append(trackEl);
   }
   addTrack();
-  video.src = link.url;
+  // Do not assign the original media URL: all playback starts through the compatibility
+  // pipeline so the audio is converted to AAC before it reaches the browser.
 
   // ----- progress overlay
   const pvText = h("span", null, "Preparing…");
@@ -872,13 +873,14 @@ function openPlayer(link, title) {
   function decide() {
     const v = (info && info.video) || {};
     const a = ((info && info.audio) || [])[audioIndex];
-    const vc = String(v.codec || "").toLowerCase(), pix = String(v.pix_fmt || "");
-    const vcopy = (vc === "h264" && (pix === "yuv420p" || pix === "yuvj420p")) || (vc === "hevc" && pix === "yuv420p" && hevcOk);
+    const vc = String(v.codec || "").toLowerCase();
     const ac = a ? String(a.codec || "").toLowerCase() : "";
-    return { v: vcopy ? "copy" : "h264", a: ["aac", "mp3", "opus", "flac"].includes(ac) ? "copy" : "aac", tag: vc === "hevc" && vcopy, vc: vc, ac: ac };
+    // Preserve the original video bit-for-bit: never resize or re-encode it here.
+    // Only audio is transcoded to AAC for reliable browser playback.
+    return { v: "copy", a: "aac", tag: vc === "hevc" && hevcOk, vc: vc, ac: ac };
   }
   function describe() {
-    const parts = [plan.v === "copy" ? "picture used as it is" : "picture converted to H.264 (" + (height ? height + "p" : "original size") + ")", plan.a === "copy" ? "sound used as it is" : "sound converted to AAC"];
+    const parts = ["original picture preserved (no resizing or re-encoding)", "sound converted to AAC"];
     let t = "Compatibility mode: " + parts.join(", ") + ".";
     if (plan.v !== "copy") t += " Converting the picture is heavy for the phone. If it stutters, pick 480p or use Open in VLC.";
     say(t, false);
@@ -1019,6 +1021,10 @@ function openPlayer(link, title) {
       h("button", { class: "btn primary", onclick: stop }, "Close")));
   backdrop.append(panel);
   document.body.append(backdrop);
+  // Prepare the compatibility stream immediately. The original Play action that opened
+  // this dialog is the user's playback intent; the custom controls remain available if
+  // the browser requires a second tap after the asynchronous probe/conversion setup.
+  startCompat(savedPos(), "Preparing compatible audio and video…");
 }
 
 function showPin(onDone) {
