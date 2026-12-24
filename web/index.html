@@ -209,6 +209,8 @@ background:radial-gradient(85% 55% at var(--gx,18%) var(--gy,0%),rgba(255,255,25
 .cbar[hidden]{display:none}
 .stage:fullscreen{background:#000;display:flex;flex-direction:column;justify-content:center;padding:12px}
 .stage:fullscreen video{max-height:calc(100vh - 70px)!important;border-radius:0!important}
+.stage movi-player{display:block;width:100%;max-height:56vh;background:#000;border-radius:16px;overflow:hidden}
+.stage:fullscreen movi-player{max-height:calc(100vh - 70px)!important;border-radius:0!important}
 @property --tint{syntax:"<color>";inherits:true;initial-value:rgba(255,122,89,.34)}
 .aurora i:nth-child(4){background:radial-gradient(circle,var(--tint),rgba(255,122,89,0) 66%)}
 .top-r{display:flex;align-items:center;gap:8px}
@@ -280,6 +282,14 @@ html.calm .spin{animation:spin .8s linear infinite!important}
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 <div id="stage"><div id="app"></div></div>
 <div id="live" class="toast" role="status" aria-live="polite" hidden></div>
+<!-- Movi Player: upgrade the dynamically-created MovieBox <video> element.
+     The watch option is needed because the player is created when a user presses Play. -->
+<script
+  type="module"
+  src="https://cdn.jsdelivr.net/npm/movi-player/dist/element.js"
+  data-upgrade="video"
+  data-upgrade-watch>
+</script>
 <script>
 "use strict";
 const app = document.getElementById("app");
