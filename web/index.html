@@ -25,7 +25,7 @@
 *{box-sizing:border-box}
 html{background:var(--bg)}
 html,body{margin:0;color:var(--text);font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none;-webkit-font-smoothing:antialiased}
-body{min-height:100vh;min-height:100dvh}
+body{min-height:100vh;min-height:100dvh;overflow-x:clip}
 button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation}
 a{color:inherit;text-decoration:none;touch-action:manipulation}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -200,6 +200,73 @@ background:radial-gradient(85% 55% at var(--gx,18%) var(--gy,0%),rgba(255,255,25
 @keyframes sweep{to{transform:translateX(100%)}}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes rip{from{transform:translate(-50%,-50%) scale(0);opacity:1}to{transform:translate(-50%,-50%) scale(1);opacity:0}}
+
+/* ---------- motion pack 2: direction, depth, delight (all off in Calm mode / reduced motion) ---------- */
+@property --tint{syntax:"<color>";inherits:true;initial-value:rgba(255,122,89,.34)}
+.aurora i:nth-child(4){background:radial-gradient(circle,var(--tint),rgba(255,122,89,0) 66%)}
+.top-r{display:flex;align-items:center;gap:8px}
+.btn.calm-btn{width:40px;height:40px;padding:0}
+.logo{position:relative;overflow:hidden}
+.sec-head h2{position:relative}
+.toast{overflow:hidden}
+.toast::after{content:"";position:absolute;left:0;bottom:0;height:3px;width:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));transform-origin:left;transform:scaleX(0);opacity:0}
+.btn .spin{margin:0}
+.btn.busy:disabled{opacity:.9}
+.seg{position:relative;display:flex;width:fit-content;flex-wrap:nowrap;gap:0;padding:4px;border-radius:30px;background:var(--spec),var(--fill),rgba(255,255,255,.02);border:1px solid var(--line);box-shadow:var(--edge)}
+.seg .chip,.seg .chip[aria-pressed="true"]{position:relative;z-index:1;height:40px;background:none;border-color:transparent;box-shadow:none}
+.seg .chip[aria-pressed="true"]{color:var(--ink)}
+.seg-ind{position:absolute;z-index:0;left:0;top:0;width:var(--w,0);height:var(--h,0);border-radius:24px;pointer-events:none;opacity:0;transform:translate(var(--x,0),var(--y,0));background:var(--liquid);box-shadow:inset 0 1px 1px rgba(255,255,255,.7),0 6px 18px -4px rgba(255,140,70,.55)}
+.seg-ind.ready{transition:transform .55s var(--spring),width .55s var(--spring),opacity .3s}
+.dlcard.done .tt::before{content:"\2713";display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;margin-right:8px;border-radius:10px;background:var(--liquid);color:var(--ink);font-size:12px;font-weight:700;vertical-align:1px}
+.burst{position:fixed;z-index:30;width:0;height:0;pointer-events:none}
+.burst i{position:absolute;left:-4px;top:-4px;width:8px;height:8px;border-radius:50%;background:var(--c);box-shadow:0 0 10px var(--c);animation:bout .85s var(--ease) forwards}
+.burst::before{content:"";position:absolute;left:-18px;top:-18px;width:36px;height:36px;border-radius:50%;border:2px solid rgba(255,181,71,.85);animation:bring .7s var(--ease) forwards}
+.fl{position:absolute;top:46%;transform:translate(-50%,-50%);padding:6px 14px;border-radius:16px;font-weight:700;font-size:15px;color:#fff;background:rgba(10,12,18,.62);pointer-events:none;animation:flfly .8s var(--ease) forwards}
+@keyframes bout{to{transform:translate(var(--dx),var(--dy)) scale(.2);opacity:0}}
+@keyframes bring{from{transform:scale(.3);opacity:1}to{transform:scale(2.4);opacity:0}}
+@keyframes flfly{from{opacity:0;transform:translate(-50%,-20%) scale(.7)}25%{opacity:1}to{opacity:0;transform:translate(-50%,-95%) scale(1.1)}}
+@keyframes vFwd{from{opacity:0;transform:translateX(36px) scale(.985)}}
+@keyframes vBack{from{opacity:0;transform:translateX(-36px) scale(.985)}}
+@keyframes vR{from{opacity:0;transform:translateX(26px)}}
+@keyframes vL{from{opacity:0;transform:translateX(-26px)}}
+@keyframes underline{from{transform:scaleX(0)}}
+@keyframes glint{0%,72%{transform:translateX(-130%)}100%{transform:translateX(130%)}}
+@keyframes tdrain{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+@keyframes toastout{to{opacity:0;transform:translateY(14px) scale(.92)}}
+@keyframes chipOn{0%{transform:scale(.9)}60%{transform:scale(1.07)}}
+@keyframes rise{from{opacity:0;transform:translateY(16px)}}
+@keyframes doneflash{0%{box-shadow:var(--edge),0 0 0 0 rgba(255,181,71,.7)}45%{box-shadow:var(--edge),0 0 42px rgba(255,181,71,.6)}100%{box-shadow:var(--edge)}}
+@keyframes gone{to{opacity:0;transform:translateX(48px) scale(.95)}}
+@keyframes breathe{50%{box-shadow:var(--edge),0 0 0 4px rgba(255,181,71,.25),0 0 30px rgba(255,181,71,.5)}}
+@keyframes heroOut{to{opacity:.12;transform:translateY(-34px) scale(.93)}}
+@keyframes epIn{from{opacity:0;transform:translateX(28px) scale(.96)}}
+@media (prefers-reduced-motion:no-preference){
+.aurora{transition:--tint 1.4s ease}
+html:not(.calm) #app.enter[data-dir="fwd"]{animation:vFwd .5s var(--ease) backwards}
+html:not(.calm) #app.enter[data-dir="back"]{animation:vBack .5s var(--ease) backwards}
+html:not(.calm) #app.enter[data-dir="r"]{animation:vR .45s var(--ease) backwards}
+html:not(.calm) #app.enter[data-dir="l"]{animation:vL .45s var(--ease) backwards}
+html:not(.calm) .sec-head h2::after{content:"";position:absolute;left:0;bottom:-6px;height:2px;width:100%;border-radius:2px;background:linear-gradient(90deg,var(--accent),var(--accent2),transparent);transform-origin:left;animation:underline .9s var(--ease) .25s backwards}
+html:not(.calm) .logo::after{content:"";position:absolute;inset:-20%;background:linear-gradient(105deg,transparent 40%,rgba(255,255,255,.75) 50%,transparent 60%);transform:translateX(-130%);animation:glint 7s ease-in-out 1.5s infinite}
+html:not(.calm) .tabbar a>span{transition:transform .35s var(--spring)}
+html:not(.calm) .tabbar a:active>span{transform:scale(.8)}
+html:not(.calm) .toast.on::after{opacity:.9;animation:tdrain var(--dur,3.5s) linear forwards}
+html:not(.calm) .toast.out{animation:toastout .22s ease forwards}
+html:not(.calm) .chip[aria-pressed="true"]{animation:chipOn .45s var(--spring)}
+html:not(.calm) .rise{animation:rise .55s var(--spring) var(--d,0ms) backwards}
+html:not(.calm) .dlcard.flash{animation:doneflash 1.4s ease-out}
+html:not(.calm) .dlcard.gone{animation:gone .3s ease forwards}
+html:not(.calm) .btn.busy:disabled{animation:breathe 1.3s ease-in-out infinite}
+html:not(.calm) .poster.ld::before{content:"";position:absolute;inset:0;z-index:1;background:linear-gradient(100deg,transparent 30%,rgba(255,255,255,.22) 50%,transparent 70%);transform:translateX(-100%);animation:sweep 1.4s linear infinite}
+@supports (animation-timeline:scroll()){
+html:not(.calm) .hero{animation:heroOut linear both;animation-timeline:scroll(root);animation-range:0 340px}
+}
+@supports (animation-timeline:view()){
+html:not(.calm) .ep{animation:epIn linear both;animation-timeline:view();animation-range:entry 0% entry 70%}
+}
+}
+html.calm *,html.calm *::before,html.calm *::after{animation:none!important;transition-duration:.01ms!important;transition-delay:0s!important}
+html.calm .spin{animation:spin .8s linear infinite!important}
 </style>
 </head>
 <body>
@@ -244,7 +311,8 @@ const I = {
   heart: '<path d="M12 21s-7-4.6-9.3-9A5.4 5.4 0 0 1 12 6a5.4 5.4 0 0 1 9.3 6c-2.3 4.4-9.3 9-9.3 9z"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
   play: '<path d="M7 4.5v15l13-7.5z" fill="currentColor" stroke="none"/>',
-  dl: '<path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/>'
+  dl: '<path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/>',
+  spark: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16v4M17 18h4"/>'
 };
 
 const gcache = new Map();
@@ -264,15 +332,18 @@ async function apiRaw(path, body) {
   if (!res.ok) throw new Error(json.error || "Request failed (" + res.status + ")");
   return json;
 }
-let toastTimer;
+let toastTimer, toastOut;
 function toast(msg, bad) {
+  const ms = bad ? 6000 : 3500;
   live.textContent = msg;
   live.hidden = true;
-  live.className = "toast" + (bad ? " bad" : "");
+  live.className = "toast on" + (bad ? " bad" : "");
+  live.style.setProperty("--dur", ms + "ms");
   void live.offsetWidth;
   live.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { live.hidden = true; }, bad ? 6000 : 3500);
+  clearTimeout(toastOut);
+  toastTimer = setTimeout(() => { live.classList.add("out"); toastOut = setTimeout(() => { live.hidden = true; }, 230); }, ms);
 }
 function fmtSize(n) {
   if (!n) return "";
@@ -289,10 +360,11 @@ function posterBox(item) {
   const src = safeUrl(item.poster);
   if (src) {
     const img = h("img", { alt: "", loading: "lazy", decoding: "async", referrerpolicy: "no-referrer", src: src });
-    img.addEventListener("error", () => img.remove());
-    img.addEventListener("load", () => img.classList.add("in"));
+    box.classList.add("ld");
+    img.addEventListener("error", () => { img.remove(); box.classList.remove("ld"); });
+    img.addEventListener("load", () => { img.classList.add("in"); box.classList.remove("ld"); });
     box.append(img);
-    if (img.complete && img.naturalWidth) img.classList.add("in");
+    if (img.complete && img.naturalWidth) { img.classList.add("in"); box.classList.remove("ld"); }
   }
   return box;
 }
@@ -320,8 +392,18 @@ function installButton() {
   if (!installEvent || standalone) return document.createDocumentFragment();
   return h("button", { class: "btn", style: "height:40px;padding:0 16px;font-size:13px", onclick: async () => { const ev = installEvent; installEvent = null; document.querySelectorAll(".install-slot").forEach((n) => n.replaceChildren()); try { await ev.prompt(); } catch (e) { /* ignore */ } } }, icon(I.dl, 14), "Install app");
 }
+function calmButton() {
+  const on = document.documentElement.classList.contains("calm");
+  return h("button", { class: "btn icon calm-btn", "aria-label": "Calm mode", "aria-pressed": String(on), title: "Calm mode: no animations or vibration", onclick: () => {
+    const now = !document.documentElement.classList.contains("calm");
+    document.documentElement.classList.toggle("calm", now);
+    try { localStorage.setItem("mb-calm", now ? "1" : "0"); } catch (e) { /* storage unavailable */ }
+    document.querySelectorAll(".calm-btn").forEach((b) => b.setAttribute("aria-pressed", String(now)));
+    toast(now ? "Calm mode on. Animations and vibration are off." : "Animations are back on.");
+  } }, icon(I.spark, 18));
+}
 function topBar() {
-  return h("div", { class: "top" }, h("div", { class: "brand" }, h("div", { class: "logo" }, icon(I.play, 16)), "MovieBox"), h("div", { class: "install-slot" }, installButton()));
+  return h("div", { class: "top" }, h("div", { class: "brand" }, h("div", { class: "logo" }, icon(I.play, 16)), "MovieBox"), h("div", { class: "top-r" }, h("div", { class: "install-slot" }, installButton()), calmButton()));
 }
 if ("serviceWorker" in navigator) window.addEventListener("load", () => { navigator.serviceWorker.register("/sw.js").catch(() => {}); });
 const TABS = [["home", "#/", "Home", I.home], ["search", "#/search", "Search", I.search], ["favs", "#/favs", "Favorites", I.heart], ["downloads", "#/downloads", "Downloads", I.dl]];
@@ -329,6 +411,13 @@ const ind = h("span", { class: "ind", "aria-hidden": "true" }, h("i"));
 const tabNav = h("nav", { class: "tabbar", "aria-label": "Main" }, ind, TABS.map((t) => h("a", { href: t[1], "data-tab": t[0] }, icon(t[3]), t[2])));
 document.body.append(tabNav);
 let curTab = "\u0000";
+const TAB_ORDER = TABS.map((t) => t[0]);
+function dirFor(from, to) {
+  if (from === "\u0000" || from === to) return "";
+  if (to === "") return "fwd";
+  if (from === "") return "back";
+  return TAB_ORDER.indexOf(to) > TAB_ORDER.indexOf(from) ? "r" : "l";
+}
 function placeInd() {
   const a = tabNav.querySelector('a[aria-current="page"]');
   if (!a) { ind.style.opacity = "0"; return; }
@@ -349,9 +438,11 @@ window.addEventListener("resize", placeInd);
 let token = 0;
 let animTok = -1;
 function mount(active, ...kids) {
+  const dir = dirFor(curTab, active);
   app.replaceChildren(...kids.flat().filter(Boolean));
+  if (active) setTint(null);
   setTab(active);
-  if (animTok !== token) { animTok = token; app.classList.remove("enter"); void app.offsetWidth; app.classList.add("enter"); }
+  if (animTok !== token) { animTok = token; if (dir) app.dataset.dir = dir; else delete app.dataset.dir; app.classList.remove("enter"); void app.offsetWidth; app.classList.add("enter"); }
   window.scrollTo(0, 0);
 }
 function playerBanner() {
@@ -378,10 +469,25 @@ async function viewSearch() {
   const results = h("div", { class: "section" });
   const input = h("input", { class: "search", type: "search", placeholder: "Search movies and series", "aria-label": "Search", value: S.query, autocomplete: "off", enterkeyhint: "search" });
   let timer;
-  const srcRow = h("div", { class: "chips", role: "group", "aria-label": "Source", style: "margin:18px 2px 6px" });
-  function drawSrc() {
-    srcRow.replaceChildren(...SOURCES.map((x) => h("button", { class: "chip", "aria-pressed": String(S.source === x.key), onclick: () => { S.source = x.key; drawSrc(); run(); } }, x.label)));
+  const srcRow = h("div", { class: "chips seg", role: "group", "aria-label": "Source", style: "margin:18px 2px 6px" });
+  const segInd = h("i", { class: "seg-ind", "aria-hidden": "true" });
+  const srcBtns = SOURCES.map((x) => h("button", { class: "chip", "aria-pressed": String(S.source === x.key), onclick: () => { S.source = x.key; drawSrc(); run(); } }, x.label));
+  srcRow.append(segInd, ...srcBtns);
+  function placeSeg() {
+    const on = srcBtns.find((b) => b.getAttribute("aria-pressed") === "true");
+    if (!on) { segInd.style.opacity = "0"; return; }
+    segInd.style.opacity = "1";
+    segInd.style.setProperty("--x", on.offsetLeft + "px");
+    segInd.style.setProperty("--y", on.offsetTop + "px");
+    segInd.style.setProperty("--w", on.offsetWidth + "px");
+    segInd.style.setProperty("--h", on.offsetHeight + "px");
   }
+  function drawSrc() {
+    srcBtns.forEach((b, i) => b.setAttribute("aria-pressed", String(S.source === SOURCES[i].key)));
+    placeSeg();
+  }
+  const onSegResize = () => { if (!srcRow.isConnected) { window.removeEventListener("resize", onSegResize); return; } placeSeg(); };
+  window.addEventListener("resize", onSegResize);
   async function run() {
     const q = input.value.trim();
     S.query = input.value;
@@ -399,6 +505,7 @@ async function viewSearch() {
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(timer); run(); input.blur(); } });
   drawSrc();
   mount("search", topBar(), playerBanner(), input, srcRow, results);
+  requestAnimationFrame(() => { placeSeg(); requestAnimationFrame(() => segInd.classList.add("ready")); });
   input.focus();
   run();
 }
@@ -433,7 +540,9 @@ async function viewDownloads() {
     c.ss.textContent = line;
     c.er.textContent = it.status === "failed" && it.error ? it.error : "";
     c.er.hidden = !c.er.textContent;
+    c.el.classList.toggle("done", it.status === "done");
     if (c.status !== it.status) {
+      if (it.status === "done" && c.status) { c.el.classList.add("flash"); buzz([12, 60, 12]); }
       c.status = it.status;
       c.acts.replaceChildren();
       if (it.status === "preparing" || it.status === "downloading") c.acts.append(h("button", { class: "btn", onclick: () => act(it.id, "pause") }, "Pause"));
@@ -447,7 +556,7 @@ async function viewDownloads() {
       const data = await apiRaw("/api/downloads");
       if (my !== token) return;
       const ids = new Set(data.items.map((i) => i.id));
-      for (const [id, c] of cards) if (!ids.has(id)) { c.el.remove(); cards.delete(id); }
+      for (const [id, c] of cards) if (!ids.has(id)) { cards.delete(id); if (motionOK()) { c.el.classList.add("gone"); setTimeout(() => c.el.remove(), 300); } else c.el.remove(); }
       data.items.forEach(paint);
       const note = list.querySelector(".empty");
       if (!data.items.length && !note) list.append(h("div", { class: "empty" }, "No downloads yet. Open a title, tap Play, then Download."));
@@ -482,7 +591,7 @@ async function viewTitle(id, qs) {
 
   const favBtn = h("button", { class: "btn icon", "aria-label": "Favorite", "aria-pressed": String(fav) }, icon(I.heart, 22));
   favBtn.addEventListener("click", async () => {
-    try { const r = await api("/api/favorites/toggle", { id: d.id, provider: provider }); fav = r.favorite; favBtn.setAttribute("aria-pressed", String(fav)); if (fav) { favBtn.classList.remove("pop"); void favBtn.offsetWidth; favBtn.classList.add("pop"); } toast(fav ? "Added to favorites" : "Removed from favorites"); }
+    try { const r = await api("/api/favorites/toggle", { id: d.id, provider: provider }); fav = r.favorite; favBtn.setAttribute("aria-pressed", String(fav)); if (fav) { favBtn.classList.remove("pop"); void favBtn.offsetWidth; favBtn.classList.add("pop"); burst(favBtn); buzz([10, 40, 10]); } toast(fav ? "Added to favorites" : "Removed from favorites"); }
     catch (e) { toast(e.message, true); }
   });
 
@@ -511,6 +620,7 @@ async function viewTitle(id, qs) {
   }
   function firstEp(sn) { const s = d.seasons.find((x) => x.number === sn); return s && s.episodes[0] ? s.episodes[0].number : 1; }
   drawBody();
+  setTint(GRADS[hash(d.title || d.id) % GRADS.length][0] + "99");
   mount("", h("button", { class: "back", "aria-label": "Back", onclick: () => history.back() }, icon(I.back, 20)), hero,
     d.tagline ? h("p", { class: "desc", style: "font-weight:600" }, d.tagline) : null,
     d.description ? h("p", { class: "desc" }, d.description) : null, body);
@@ -545,7 +655,8 @@ async function openSheet(d, season, episode) {
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
   document.body.append(backdrop);
 
-  function busy(btn, text) { btn.replaceChildren(text); }
+  let riseAt = 0;
+  function busy(btn, text) { btn.classList.add("busy"); btn.replaceChildren(h("span", { class: "spin", "aria-hidden": "true" }), text); }
   const slowNote = autoMode ? "Finding a working link on 4KHDHub. This can take up to 30 seconds." : "";
   function serverName(m, i) { return "Server " + (i + 1) + (m.label && m.label !== "Direct" ? " \u00b7 " + m.label : ""); }
 
@@ -645,8 +756,10 @@ async function openSheet(d, season, episode) {
       st.rel.forEach((r, i) => { if (r.playable && qualityNum(r.quality) > bestQ) { best = i; bestQ = qualityNum(r.quality); } });
       st.r = best >= 0 ? best : 0;
       draw();
+      riseAt = Date.now();
+      riseIn(body);
       api("/api/subtitles?id=" + encodeURIComponent(subject) + "&season=" + season + "&episode=" + episode + "&release=" + st.rel[st.r].index + pp)
-        .then((r) => { if (subject !== st.subject) return; st.subs = r.subtitles; const en = st.subs.find((s) => /english/i.test(s.name)); if (en) st.sub = en.index; draw(); })
+        .then((r) => { if (subject !== st.subject) return; st.subs = r.subtitles; const en = st.subs.find((s) => /english/i.test(s.name)); if (en) st.sub = en.index; draw(); if (Date.now() - riseAt < 900) riseIn(body, riseAt); })
         .catch(() => {});
     } catch (e) { if (subject === st.subject) body.replaceChildren(h("div", { class: "err" }, e.message)); }
   }
@@ -699,7 +812,7 @@ function openPlayer(link, title) {
     h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", "aria-label": "Earlier", onclick: () => nudge(-0.5) }, "−0.5 s"), delayText,
     h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", "aria-label": "Later", onclick: () => nudge(0.5) }, "+0.5 s")) : null;
 
-  function skip(by) { video.currentTime = Math.max(0, Math.min((video.duration || 1e9), video.currentTime + by)); }
+  function skip(by) { video.currentTime = Math.max(0, Math.min((video.duration || 1e9), video.currentTime + by)); floatLabel(stage, (by > 0 ? "+" : "\u2212") + Math.abs(by) + " s", by > 0 ? 1 : -1); }
   function fullscreen() { const f = video.requestFullscreen || video.webkitRequestFullscreen; if (f) f.call(video); }
   const tools = h("div", { class: "chips" },
     h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: () => skip(-10) }, "−10 s"),
@@ -720,8 +833,9 @@ function openPlayer(link, title) {
     else if (e.key === "m" || e.key === "M") video.muted = !video.muted;
   };
   document.addEventListener("keydown", onKey);
+  const stage = h("div", { style: "position:relative" }, video);
   const panel = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": "Player", style: "border-radius:28px;border-bottom:1px solid var(--line);max-width:960px" },
-    h("h2", { style: "font-size:18px;overflow-wrap:anywhere" }, title), video, msg,
+    h("h2", { style: "font-size:18px;overflow-wrap:anywhere" }, title), stage, msg,
     h("div", null, h("div", { class: "label" }, "Speed"), speedRow), tools, delayRow,
     h("div", { class: "chips" },
       h("a", { class: "btn", href: link.m3u, download: "play.m3u" }, "Open in VLC"),
@@ -791,6 +905,36 @@ if (window.matchMedia("(hover: hover) and (pointer: fine)").matches && !RM.match
     if (p && !p.contains(e.relatedTarget)) reset(p);
   });
 }
+
+// ---------- extra motion: calm mode, haptics, bursts ----------
+(function initCalm() { try { if (localStorage.getItem("mb-calm") === "1" || (navigator.connection && navigator.connection.saveData)) document.documentElement.classList.add("calm"); } catch (e) { /* storage unavailable */ } })();
+function motionOK() { return !RM.matches && !document.documentElement.classList.contains("calm"); }
+function buzz(p) { if (!motionOK()) return; try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) { /* not supported */ } }
+function setTint(c) { const a = document.querySelector(".aurora"); if (!a) return; if (c) a.style.setProperty("--tint", c); else a.style.removeProperty("--tint"); }
+function riseIn(box, t0) {
+  if (!motionOK()) return;
+  const gone = t0 ? Date.now() - t0 : 0;
+  [...box.children].forEach((c, i) => { const d = Math.min(i, 8) * 60 - gone; if (d + 560 <= 0) return; c.style.setProperty("--d", d + "ms"); c.classList.add("rise"); });
+}
+function floatLabel(parent, text, side) {
+  if (!motionOK() || !parent) return;
+  const s = h("span", { class: "fl", style: "left:" + (side < 0 ? "22%" : side > 0 ? "78%" : "50%") }, text);
+  parent.append(s);
+  setTimeout(() => s.remove(), 850);
+}
+function burst(el) {
+  if (!motionOK() || !el) return;
+  const r = el.getBoundingClientRect();
+  const box = h("div", { class: "burst", "aria-hidden": "true", style: "left:" + (r.left + r.width / 2) + "px;top:" + (r.top + r.height / 2) + "px" });
+  const cols = ["#FFB547", "#FF7A59", "#7C5CFF", "#24AABE", "#FFE2A8"];
+  for (let i = 0; i < 10; i++) { const a = (i / 10) * Math.PI * 2 + 0.3, d = 44 + (i % 3) * 14; box.append(h("i", { style: "--dx:" + (Math.cos(a) * d).toFixed(1) + "px;--dy:" + (Math.sin(a) * d).toFixed(1) + "px;--c:" + cols[i % cols.length] })); }
+  document.body.append(box);
+  setTimeout(() => box.remove(), 1000);
+}
+document.addEventListener("click", (e) => {
+  const t = e.target.closest && e.target.closest(".btn:not(:disabled),.chip:not(:disabled),.tabbar a,.back,.ep button,.relbox>button:not(:disabled)");
+  if (t) buzz(6);
+}, true);
 async function start() {
   try {
     const au = await apiRaw("/api/auth");
