@@ -57,6 +57,8 @@ struct ApiState {
     /// True when reachable from the internet: longer lockouts.
     strict: bool,
     links: Mutex<Vec<(String, Link)>>,
+    /// The port this server listens on (the converter reads our own stream link through it).
+    port: u16,
     /// Resolved 4KHDHub file links, kept briefly so Play then Download (or a retry) is instant.
     resolved: Mutex<HashMap<String, (std::time::Instant, Resolved)>>,
 }
@@ -245,6 +247,7 @@ pub async fn serve(opts: ServeOptions) -> std::io::Result<()> {
         public_hosts: Mutex::new(opts.public_host.clone().into_iter().collect()),
         strict: opts.internet(),
         links: Mutex::new(Vec::new()),
+        port,
         resolved: Mutex::new(HashMap::new()),
     });
     println!("MovieBox phone app is running.");
@@ -409,6 +412,9 @@ async fn handle(
     let p = request.path.as_str();
     if p.starts_with("/s/") || p.starts_with("/sub/") {
         return serve_link(&mut stream, &state, &request).await;
+    }
+    if p.starts_with("/t/") {
+        return serve_convert(&mut stream, &state, &request).await;
     }
     let open = matches!(
         p,
@@ -661,6 +667,7 @@ fn reason_for(status: u16) -> &'static str {
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         _ => "Bad Gateway",
     }
 }
@@ -735,6 +742,8 @@ async fn route(state: &Arc<ApiState>, req: &Request) -> Reply {
         ("GET", "/api/details") => details(state, req).await,
         ("GET", "/api/streams") => streams(state, req).await,
         ("GET", "/api/subtitles") => subtitles(state, req).await,
+        ("GET", "/api/probe") => probe_link(state, req).await,
+        ("GET", "/api/keyframe") => keyframe_link(state, req).await,
         ("GET", "/api/favorites") => favorites_list(),
         ("POST", "/api/favorites/toggle") => favorites_toggle(state, req).await,
         ("GET", "/api/recent") => recent_list(),
@@ -1804,6 +1813,430 @@ async fn link_create(state: &Arc<ApiState>, req: &Request) -> Reply {
     }))
 }
 
+// ---------- compatibility mode: ffmpeg converts what the browser cannot play ----------
+
+static ACTIVE_CONVERSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_CONVERSIONS: usize = 3;
+const NO_FFMPEG: &str = "ffmpeg is not installed on the phone. In Termux run: pkg install ffmpeg";
+
+/// Holds one of the few conversion slots (each one uses a lot of the phone's CPU).
+struct ConversionSlot;
+
+impl ConversionSlot {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if ACTIVE_CONVERSIONS.fetch_add(1, SeqCst) >= MAX_CONVERSIONS {
+            ACTIVE_CONVERSIONS.fetch_sub(1, SeqCst);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for ConversionSlot {
+    fn drop(&mut self) {
+        ACTIVE_CONVERSIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ConvertOpts {
+    start: f64,
+    video_copy: bool,
+    audio_copy: bool,
+    height: u32,
+    audio_index: usize,
+    hvc1: bool,
+}
+
+fn convert_opts(query: &HashMap<String, String>) -> ConvertOpts {
+    let num = |k: &str| query.get(k).and_then(|v| v.parse::<f64>().ok());
+    ConvertOpts {
+        start: num("start")
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 259_200.0)),
+        video_copy: query.get("v").is_some_and(|v| v == "copy"),
+        audio_copy: query.get("a").is_some_and(|v| v == "copy"),
+        height: num("h")
+            .map(|h| h as u32)
+            .filter(|h| matches!(h, 0 | 360 | 480 | 720 | 1080))
+            .unwrap_or(720),
+        audio_index: num("ai")
+            .map(|i| i as usize)
+            .filter(|i| *i < 32)
+            .unwrap_or(0),
+        hvc1: query.get("tag").is_some_and(|v| v == "hvc1"),
+    }
+}
+
+/// ffmpeg arguments: read `input`, write a fragmented MP4 (playable while it is still being
+/// made) to stdout. Video is copied when the browser can already decode it, audio is
+/// converted to stereo AAC unless the browser can already decode it.
+fn ffmpeg_args(input: &str, o: &ConvertOpts) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-fflags",
+        "+genpts",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+    if o.start > 0.0 {
+        // When copying video ffmpeg lands one key frame early if the time is exactly on one,
+        // so aim a hair past it: the picture then starts exactly at the key frame we asked for.
+        let seek = if o.video_copy {
+            o.start + 0.02
+        } else {
+            o.start
+        };
+        let start = format!("{seek:.3}");
+        push(&["-ss", &start]);
+    }
+    let audio_map = format!("0:a:{}?", o.audio_index);
+    push(&[
+        "-i", input, "-map", "0:v:0", "-map", &audio_map, "-sn", "-dn",
+    ]);
+    if o.video_copy {
+        push(&["-c:v", "copy", "-avoid_negative_ts", "make_zero"]);
+        if o.hvc1 {
+            push(&["-tag:v", "hvc1"]);
+        }
+    } else {
+        push(&[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-crf",
+            "26",
+            "-profile:v",
+            "main",
+            "-pix_fmt",
+            "yuv420p",
+            "-force_key_frames",
+            "expr:gte(t,n_forced*2)",
+        ]);
+        if o.height > 0 {
+            let vf = format!("scale=w=-2:h='min({},ih)':flags=fast_bilinear", o.height);
+            push(&["-vf", &vf]);
+        }
+    }
+    if o.audio_copy {
+        push(&["-c:a", "copy"]);
+    } else {
+        push(&["-c:a", "aac", "-b:a", "160k", "-ac", "2"]);
+    }
+    push(&[
+        "-max_muxing_queue_size",
+        "2048",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+    ]);
+    a
+}
+
+/// Our own stream link on this phone: it already adds the headers the file server needs,
+/// so ffmpeg and ffprobe can read it like any plain file.
+fn local_stream_url(state: &ApiState, token: &str, link: &Link) -> String {
+    format!(
+        "http://127.0.0.1:{}/s/{}/{}",
+        state.port,
+        token,
+        encode_path_segment(&link.filename)
+    )
+}
+
+/// Picks what the browser needs to know out of `ffprobe -print_format json` output.
+fn parse_probe(v: &Value) -> Value {
+    let streams = v["streams"].as_array().cloned().unwrap_or_default();
+    let video = streams.iter().find(|s| {
+        s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64() != Some(1)
+    });
+    let audio: Vec<Value> = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+        .enumerate()
+        .map(|(i, s)| {
+            json!({
+                "index": i,
+                "codec": s["codec_name"],
+                "channels": s["channels"],
+                "lang": s["tags"]["language"],
+                "title": s["tags"]["title"],
+            })
+        })
+        .collect();
+    let seconds = |x: &Value| x.as_str().and_then(|d| d.parse::<f64>().ok());
+    let duration = seconds(&v["format"]["duration"])
+        .or_else(|| video.and_then(|s| seconds(&s["duration"])))
+        .filter(|d| d.is_finite() && *d > 0.0);
+    json!({
+        "duration": duration,
+        "container": v["format"]["format_name"],
+        "video": video.map(|s| json!({
+            "codec": s["codec_name"],
+            "profile": s["profile"],
+            "pix_fmt": s["pix_fmt"],
+            "width": s["width"],
+            "height": s["height"],
+        })),
+        "audio": audio,
+    })
+}
+
+async fn probe_link(state: &Arc<ApiState>, req: &Request) -> Reply {
+    let Some(token) = req.query.get("token") else {
+        return json_err(400, "Missing link");
+    };
+    let Some(link) = find_link(state, token) else {
+        return json_err(404, "This link has expired. Start it again.");
+    };
+    let url = local_stream_url(state, token, &link);
+    let child = tokio::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-probesize",
+            "10000000",
+            "-analyzeduration",
+            "10000000",
+            "-i",
+            &url,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let child = match child {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return json_err(501, NO_FFMPEG),
+        Err(e) => return json_err(500, format!("Could not start ffprobe: {e}")),
+    };
+    let out =
+        match tokio::time::timeout(std::time::Duration::from_secs(40), child.wait_with_output())
+            .await
+        {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return json_err(500, format!("ffprobe failed: {e}")),
+            Err(_) => {
+                return json_err(
+                    502,
+                    "Reading this file took too long. Try another server for this quality.",
+                );
+            }
+        };
+    if !out.status.success() {
+        let text = String::from_utf8_lossy(&out.stderr);
+        let tail = text.trim().lines().last().unwrap_or("no details");
+        return json_err(
+            502,
+            format!("The converter could not read this file: {tail}"),
+        );
+    }
+    match serde_json::from_slice::<Value>(&out.stdout) {
+        Ok(v) => json_ok(parse_probe(&v)),
+        Err(_) => json_err(502, "The converter returned something unreadable."),
+    }
+}
+
+/// From `ffprobe -show_entries packet=pts_time,flags -of csv=p=0` lines like `12.345000,K__`:
+/// the time of the last key frame at or before `at` (copying video can only start on one).
+fn parse_keyframe(text: &str, at: f64) -> f64 {
+    let keys: Vec<f64> = text
+        .lines()
+        .filter_map(|l| {
+            let (t, flags) = l.trim().split_once(',')?;
+            flags.contains('K').then(|| t.parse::<f64>().ok()).flatten()
+        })
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .collect();
+    keys.iter()
+        .copied()
+        .filter(|t| *t <= at + 0.05)
+        .fold(None, |best: Option<f64>, t| {
+            Some(best.map_or(t, |b| b.max(t)))
+        })
+        .or_else(|| keys.first().copied())
+        .unwrap_or(at)
+}
+
+async fn keyframe_link(state: &Arc<ApiState>, req: &Request) -> Reply {
+    let Some(token) = req.query.get("token") else {
+        return json_err(400, "Missing link");
+    };
+    let Some(link) = find_link(state, token) else {
+        return json_err(404, "This link has expired. Start it again.");
+    };
+    let at = req
+        .query
+        .get("at")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.clamp(0.0, 259_200.0));
+    if at < 0.5 {
+        return json_ok(json!({ "start": 0.0 }));
+    }
+    let url = local_stream_url(state, token, &link);
+    let window = format!("{at:.3}%+12");
+    let child = tokio::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            &window,
+            "-show_entries",
+            "packet=pts_time,flags",
+            "-of",
+            "csv=p=0",
+            "-i",
+            &url,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn();
+    let child = match child {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return json_err(501, NO_FFMPEG),
+        Err(e) => return json_err(500, format!("Could not start ffprobe: {e}")),
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    // If it cannot be worked out, start at the requested time: the picture may begin a little
+    // earlier than the slider says, which is better than failing.
+    let start = out
+        .map(|o| parse_keyframe(&String::from_utf8_lossy(&o.stdout), at))
+        .unwrap_or(at);
+    json_ok(json!({ "start": start }))
+}
+
+async fn serve_convert(
+    stream: &mut TcpStream,
+    state: &Arc<ApiState>,
+    req: &Request,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    if req.method != "GET" {
+        return write_reply(stream, json_err(405, "Method not allowed")).await;
+    }
+    let rest = req.path.strip_prefix("/t/").unwrap_or("");
+    let (token, name) = rest.split_once('/').unwrap_or((rest, ""));
+    if name != "stream.mp4" {
+        return write_reply(stream, json_err(404, "Not found")).await;
+    }
+    let Some(link) = find_link(state, token) else {
+        return write_reply(
+            stream,
+            json_err(404, "This link has expired. Start it again."),
+        )
+        .await;
+    };
+    let Some(_slot) = ConversionSlot::take() else {
+        return write_reply(
+            stream,
+            json_err(
+                429,
+                "The phone is already converting other videos. Close one and try again.",
+            ),
+        )
+        .await;
+    };
+    let opts = convert_opts(&req.query);
+    let url = local_stream_url(state, token, &link);
+    let spawned = tokio::process::Command::new("ffmpeg")
+        .args(ffmpeg_args(&url, &opts))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return write_reply(stream, json_err(501, NO_FFMPEG)).await;
+        }
+        Err(e) => {
+            return write_reply(
+                stream,
+                json_err(500, format!("Could not start ffmpeg: {e}")),
+            )
+            .await;
+        }
+    };
+    let (Some(mut out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return write_reply(stream, json_err(500, "Could not read from ffmpeg")).await;
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    let first = tokio::time::timeout(std::time::Duration::from_secs(90), out.read(&mut buf)).await;
+    let n = match first {
+        Ok(Ok(n)) if n > 0 => n,
+        other => {
+            let mut text = String::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                err.take(4096).read_to_string(&mut text),
+            )
+            .await;
+            let _ = child.start_kill();
+            let tail = match (text.trim().lines().last(), other.is_err()) {
+                (Some(t), _) => t.to_string(),
+                (None, true) => "it took too long to start".to_string(),
+                (None, false) => "no details".to_string(),
+            };
+            return write_reply(
+                stream,
+                json_err(
+                    502,
+                    format!("Could not convert this file for the browser: {tail}"),
+                ),
+            )
+            .await;
+        }
+    };
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    // Stop as soon as the browser goes away (it does when you seek or close the player).
+    let (mut rd, mut wr) = stream.split();
+    let mut one = [0u8; 1];
+    let mut len = n;
+    loop {
+        let wrote = tokio::select! {
+            r = wr.write_all(&buf[..len]) => r.is_ok(),
+            _ = rd.read(&mut one) => false,
+        };
+        if !wrote {
+            break;
+        }
+        len = tokio::select! {
+            r = out.read(&mut buf) => match r { Ok(n) if n > 0 => n, _ => break },
+            _ = rd.read(&mut one) => break,
+        };
+    }
+    let _ = child.start_kill();
+    let _ = wr.shutdown().await;
+    Ok(())
+}
+
 fn find_link(state: &ApiState, token: &str) -> Option<Link> {
     state.links.lock().ok().and_then(|links| {
         links
@@ -2151,6 +2584,7 @@ mod tests {
             public_hosts: Mutex::new(Vec::new()),
             strict: false,
             links: Mutex::new(Vec::new()),
+            port: 0,
             resolved: Mutex::new(HashMap::new()),
         })
     }
@@ -2442,6 +2876,117 @@ mod tests {
             Some("abc")
         );
         assert_eq!(cookie_value("a=1", "mb_session"), None);
+    }
+
+    #[test]
+    fn convert_options_are_clamped_and_defaulted() {
+        let q = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let d = convert_opts(&q(&[]));
+        assert_eq!(
+            d,
+            ConvertOpts {
+                start: 0.0,
+                video_copy: false,
+                audio_copy: false,
+                height: 720,
+                audio_index: 0,
+                hvc1: false
+            }
+        );
+        let o = convert_opts(&q(&[
+            ("start", "-50"),
+            ("v", "copy"),
+            ("a", "copy"),
+            ("h", "999"),
+            ("ai", "99"),
+            ("tag", "hvc1"),
+        ]));
+        assert_eq!(o.start, 0.0);
+        assert!(o.video_copy && o.audio_copy && o.hvc1);
+        assert_eq!(o.height, 720);
+        assert_eq!(o.audio_index, 0);
+        assert_eq!(convert_opts(&q(&[("start", "inf")])).start, 0.0);
+        assert_eq!(convert_opts(&q(&[("start", "1e12")])).start, 259_200.0);
+        assert_eq!(convert_opts(&q(&[("h", "480")])).height, 480);
+        assert_eq!(convert_opts(&q(&[("ai", "2")])).audio_index, 2);
+    }
+
+    #[test]
+    fn ffmpeg_arguments_copy_or_convert() {
+        let copy = ffmpeg_args(
+            "http://127.0.0.1:1/s/t/a.mkv",
+            &ConvertOpts {
+                start: 90.5,
+                video_copy: true,
+                audio_copy: false,
+                height: 720,
+                audio_index: 1,
+                hvc1: true,
+            },
+        );
+        let joined = copy.join(" ");
+        assert!(joined.contains("-ss 90.520 -i http://127.0.0.1:1/s/t/a.mkv"));
+        assert!(joined.contains("-map 0:a:1?"));
+        assert!(joined.contains("-c:v copy"));
+        assert!(joined.contains("-tag:v hvc1"));
+        assert!(joined.contains("-c:a aac -b:a 160k -ac 2"));
+        assert!(!joined.contains("libx264"));
+        assert!(joined.ends_with("-f mp4 pipe:1"));
+        let conv = ffmpeg_args(
+            "u",
+            &ConvertOpts {
+                start: 0.0,
+                video_copy: false,
+                audio_copy: true,
+                height: 480,
+                audio_index: 0,
+                hvc1: false,
+            },
+        )
+        .join(" ");
+        assert!(!conv.contains("-ss"));
+        assert!(conv.contains("libx264"));
+        assert!(conv.contains("min(480,ih)"));
+        assert!(conv.contains("-c:a copy"));
+    }
+
+    #[test]
+    fn keyframe_is_the_last_one_before_the_wanted_time() {
+        let text = "0.000000,K__\n0.041000,___\n2.000000,K__\n2.041000,___\n4.000000,K__\n";
+        assert_eq!(parse_keyframe(text, 3.2), 2.0);
+        assert_eq!(parse_keyframe(text, 4.0), 4.0);
+        assert_eq!(parse_keyframe(text, 100.0), 4.0);
+        assert_eq!(parse_keyframe("", 7.5), 7.5);
+        // Nothing before the wanted time: the first key frame available.
+        assert_eq!(parse_keyframe("5.000000,K__\n", 1.0), 5.0);
+    }
+
+    #[test]
+    fn probe_output_is_reduced_to_what_the_browser_needs() {
+        let v = json!({
+            "format": { "duration": "5400.25", "format_name": "matroska,webm" },
+            "streams": [
+                { "codec_type": "video", "codec_name": "hevc", "profile": "Main 10", "pix_fmt": "yuv420p10le", "width": 1920, "height": 1080 },
+                { "codec_type": "audio", "codec_name": "eac3", "channels": 6, "tags": { "language": "eng" } },
+                { "codec_type": "audio", "codec_name": "aac", "channels": 2, "tags": { "language": "hin", "title": "Hindi" } },
+                { "codec_type": "subtitle", "codec_name": "subrip" }
+            ]
+        });
+        let p = parse_probe(&v);
+        assert_eq!(p["duration"], 5400.25);
+        assert_eq!(p["video"]["codec"], "hevc");
+        assert_eq!(p["video"]["pix_fmt"], "yuv420p10le");
+        assert_eq!(p["audio"].as_array().unwrap().len(), 2);
+        assert_eq!(p["audio"][1]["index"], 1);
+        assert_eq!(p["audio"][1]["lang"], "hin");
+        let empty = parse_probe(&json!({}));
+        assert!(empty["duration"].is_null());
+        assert!(empty["video"].is_null());
     }
 
     #[test]
