@@ -25,7 +25,8 @@
 *{box-sizing:border-box}
 html{background:var(--bg)}
 html,body{margin:0;color:var(--text);font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none;-webkit-font-smoothing:antialiased}
-body{min-height:100vh;min-height:100dvh;overflow-x:clip}
+body{min-height:100vh;min-height:100dvh}
+#stage{overflow-x:clip}
 button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation}
 a{color:inherit;text-decoration:none;touch-action:manipulation}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -202,6 +203,12 @@ background:radial-gradient(85% 55% at var(--gx,18%) var(--gy,0%),rgba(255,255,25
 @keyframes rip{from{transform:translate(-50%,-50%) scale(0);opacity:1}to{transform:translate(-50%,-50%) scale(1);opacity:0}}
 
 /* ---------- motion pack 2: direction, depth, delight (all off in Calm mode / reduced motion) ---------- */
+.pv{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:10px;border-radius:16px;background:rgba(5,6,10,.55);color:#fff;font-weight:600;font-size:15px;pointer-events:none}
+.pv[hidden]{display:none}
+.cbar{display:flex;align-items:center;gap:10px;padding-top:10px}
+.cbar[hidden]{display:none}
+.stage:fullscreen{background:#000;display:flex;flex-direction:column;justify-content:center;padding:12px}
+.stage:fullscreen video{max-height:calc(100vh - 70px)!important;border-radius:0!important}
 @property --tint{syntax:"<color>";inherits:true;initial-value:rgba(255,122,89,.34)}
 .aurora i:nth-child(4){background:radial-gradient(circle,var(--tint),rgba(255,122,89,0) 66%)}
 .top-r{display:flex;align-items:center;gap:8px}
@@ -271,7 +278,7 @@ html.calm .spin{animation:spin .8s linear infinite!important}
 </head>
 <body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-<div id="app"></div>
+<div id="stage"><div id="app"></div></div>
 <div id="live" class="toast" role="status" aria-live="polite" hidden></div>
 <script>
 "use strict";
@@ -769,77 +776,235 @@ async function openSheet(d, season, episode) {
 // ---------- laptop / PC extras ----------
 function fmtTime(t) { t = Math.max(0, Math.floor(t)); const hh = Math.floor(t / 3600), mm = Math.floor(t % 3600 / 60), ss = t % 60; return (hh ? hh + ":" + String(mm).padStart(2, "0") : mm) + ":" + String(ss).padStart(2, "0"); }
 function openPlayer(link, title) {
+  const tok = link.url.split("/")[2] || "";
   const posKey = "mb-pos:" + link.name;
   const savedPos = () => { try { return parseFloat(localStorage.getItem(posKey)) || 0; } catch (e) { return 0; } };
   const savePos = (v) => { try { if (v > 10) localStorage.setItem(posKey, String(Math.floor(v))); else localStorage.removeItem(posKey); } catch (e) { /* storage unavailable */ } };
   const video = h("video", { controls: "", autoplay: "", playsinline: "", preload: "metadata", style: "width:100%;max-height:56vh;background:#000;border-radius:16px" });
-  const trackEl = link.sub ? h("track", { kind: "subtitles", srclang: "en", label: "Subtitles", src: link.sub, default: "" }) : null;
-  if (trackEl) video.append(trackEl);
-  video.src = link.url;
-  const msg = h("div", { style: "font-size:13px;color:var(--muted)" }, "If the picture stays black, your browser may not support this format. Use Open in VLC or Download.");
-  video.addEventListener("error", () => { msg.textContent = "This browser cannot play this file format. Use Open in VLC, or Download."; msg.style.color = "var(--danger)"; });
+  // "direct" plays the file as it is. "compat" plays a copy the phone converts on the fly (ffmpeg).
+  let mode = "direct", info = null, plan = null, offset = 0, total = 0, audioIndex = 0, height = 720, resumeAt = 0, seekToken = 0, autoTried = false, restarts = 0, streamUrl = "", dragging = false;
+  const abs = () => (mode === "compat" ? offset : 0) + (video.currentTime || 0);
+  const chipStyle = "min-width:0;height:40px;padding:0 14px";
+  const DEFAULT_MSG = "If the picture stays black or there is no sound, turn on Compatibility mode.";
+  const msg = h("div", { style: "font-size:13px;color:var(--muted)" }, DEFAULT_MSG);
+  const say = (t, bad) => { msg.textContent = t; msg.style.color = bad ? "var(--danger)" : "var(--muted)"; };
 
-  // resume where you stopped
+  // ----- subtitles (shifted by the delay, and by the start point in compatibility mode)
+  let delay = 0, applied = 0, trackEl = null;
+  const wantShift = () => Math.round((delay - (mode === "compat" ? offset : 0)) * 10) / 10;
+  function syncCues() {
+    const diff = Math.round((wantShift() - applied) * 10) / 10;
+    if (!diff) return;
+    const tr = video.textTracks && video.textTracks[video.textTracks.length - 1];
+    if (!tr || !tr.cues || !tr.cues.length) return;
+    for (const c of [...tr.cues]) {
+      const s = c.startTime + diff, e = c.endTime + diff;
+      if (e <= 0) { try { tr.removeCue(c); } catch (err) { /* ignore */ } continue; }
+      c.startTime = Math.max(0, s); c.endTime = Math.max(c.startTime + 0.05, e);
+    }
+    applied = wantShift();
+  }
+  function addTrack() {
+    if (!link.sub) return;
+    if (trackEl) trackEl.remove();
+    applied = 0;
+    trackEl = h("track", { kind: "subtitles", srclang: "en", label: "Subtitles", src: link.sub, default: "" });
+    trackEl.addEventListener("load", syncCues);
+    video.append(trackEl);
+  }
+  addTrack();
+  video.src = link.url;
+
+  // ----- progress overlay
+  const pvText = h("span", null, "Preparing…");
+  const pv = h("div", { class: "pv", hidden: true }, h("span", { class: "spin", "aria-hidden": "true" }), pvText);
+  const showPv = (t) => { pvText.textContent = t; pv.hidden = false; };
+  const hidePv = () => { pv.hidden = true; };
+  video.addEventListener("playing", hidePv);
+  video.addEventListener("canplay", hidePv);
+  video.addEventListener("waiting", () => { if (mode === "compat") showPv("Buffering…"); });
+
+  // ----- custom controls (compatibility mode streams have no length until you seek)
+  const playBtn = h("button", { class: "chip", style: chipStyle, "aria-label": "Play or pause", onclick: () => { if (video.paused) video.play().catch(() => {}); else video.pause(); } }, "Pause");
+  const timeText = h("span", { style: "font-variant-numeric:tabular-nums;font-size:13px;min-width:96px;text-align:center" }, "0:00");
+  const seek = h("input", { type: "range", min: "0", max: "100", step: "1", value: "0", "aria-label": "Seek", style: "flex:1;min-width:0;accent-color:var(--accent)" });
+  seek.addEventListener("input", () => { dragging = true; timeText.textContent = fmtTime(+seek.value) + " / " + fmtTime(total); });
+  seek.addEventListener("change", () => { dragging = false; seekTo(+seek.value); });
+  const cbar = h("div", { class: "cbar", hidden: true }, playBtn, timeText, seek);
+  video.addEventListener("play", () => { playBtn.textContent = "Pause"; });
+  video.addEventListener("pause", () => { playBtn.textContent = "Play"; });
+  video.addEventListener("click", () => { if (mode === "compat") { if (video.paused) video.play().catch(() => {}); else video.pause(); } });
+  function paintBar() {
+    if (mode !== "compat") return;
+    seek.hidden = !total;
+    if (total) seek.max = String(Math.floor(total));
+    if (dragging) return;
+    seek.value = String(Math.floor(abs()));
+    timeText.textContent = fmtTime(abs()) + (total ? " / " + fmtTime(total) : "");
+  }
+
+  // ----- resume where you stopped
   video.addEventListener("loadedmetadata", () => {
-    const t = savedPos();
-    if (t > 10 && video.duration && t < video.duration - 30) { video.currentTime = t; toast("Resumed at " + fmtTime(t)); }
+    if (mode !== "direct") return;
+    const t = resumeAt || savedPos(), was = resumeAt;
+    resumeAt = 0;
+    if (t > 10 && video.duration && t < video.duration - (was ? 2 : 30)) { video.currentTime = t; if (!was) toast("Resumed at " + fmtTime(t)); }
   });
   let lastSave = 0;
-  video.addEventListener("timeupdate", () => { const n = Date.now(); if (n - lastSave > 5000) { lastSave = n; savePos(video.currentTime); } });
-  video.addEventListener("ended", () => savePos(0));
+  video.addEventListener("timeupdate", () => { paintBar(); const n = Date.now(); if (n - lastSave > 5000) { lastSave = n; savePos(abs()); } });
+  video.addEventListener("ended", () => {
+    if (mode === "compat" && total && abs() < total - 5 && restarts < 2) { restarts++; startCompat(abs(), "The stream stopped. Reconnecting…"); return; }
+    savePos(0);
+  });
 
-  // speed
+  // ----- compatibility mode
+  const hevcOk = (() => { try { return !!(window.MediaSource && MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L153.B0"')); } catch (e) { return false; } })();
+  function decide() {
+    const v = (info && info.video) || {};
+    const a = ((info && info.audio) || [])[audioIndex];
+    const vc = String(v.codec || "").toLowerCase(), pix = String(v.pix_fmt || "");
+    const vcopy = (vc === "h264" && (pix === "yuv420p" || pix === "yuvj420p")) || (vc === "hevc" && pix === "yuv420p" && hevcOk);
+    const ac = a ? String(a.codec || "").toLowerCase() : "";
+    return { v: vcopy ? "copy" : "h264", a: ["aac", "mp3", "opus", "flac"].includes(ac) ? "copy" : "aac", tag: vc === "hevc" && vcopy, vc: vc, ac: ac };
+  }
+  function describe() {
+    const parts = [plan.v === "copy" ? "picture used as it is" : "picture converted to H.264 (" + (height ? height + "p" : "original size") + ")", plan.a === "copy" ? "sound used as it is" : "sound converted to AAC"];
+    let t = "Compatibility mode: " + parts.join(", ") + ".";
+    if (plan.v !== "copy") t += " Converting the picture is heavy for the phone. If it stutters, pick 480p or use Open in VLC.";
+    say(t, false);
+  }
+  const compatBtn = h("button", { class: "chip", style: chipStyle, "aria-pressed": "false", onclick: () => { if (mode === "compat") backToDirect(); else startCompat(abs() || savedPos(), "Preparing on the phone…"); } }, "Compatibility mode");
+  const extra = h("div", { style: "display:flex;flex-direction:column;gap:12px" });
+  function drawExtra() {
+    extra.replaceChildren();
+    if (mode !== "compat" || !info) return;
+    const aud = info.audio || [];
+    if (aud.length > 1) {
+      extra.append(h("div", null, h("div", { class: "label" }, "Audio"), h("div", { class: "chips" }, aud.map((a, i) => h("button", { class: "chip", style: chipStyle, "aria-pressed": String(i === audioIndex), onclick: () => { if (i === audioIndex) return; audioIndex = i; startCompat(abs(), "Switching audio…"); } },
+        [a.title || a.lang || "Track " + (i + 1), String(a.codec || "").toUpperCase(), a.channels ? a.channels + "ch" : ""].filter(Boolean).join(" · "))))));
+    }
+    if (plan && plan.v !== "copy") {
+      extra.append(h("div", null, h("div", { class: "label" }, "Picture size"), h("div", { class: "chips" }, [[480, "480p"], [720, "720p"], [0, "Original"]].map((o) => h("button", { class: "chip", style: chipStyle, "aria-pressed": String(height === o[0]), onclick: () => { if (height === o[0]) return; height = o[0]; startCompat(abs(), "Changing size…"); } }, o[1])))));
+    }
+  }
+  async function startCompat(at, why) {
+    const my = ++seekToken;
+    showPv(why || "Preparing…");
+    try {
+      if (!info) info = await api("/api/probe?token=" + encodeURIComponent(tok));
+      if (my !== seekToken) return;
+      plan = decide();
+      total = info.duration || 0;
+      let start = Math.max(0, at || 0);
+      if (total) start = Math.min(start, Math.max(0, total - 3));
+      if (plan.v === "copy" && start >= 1) {
+        const k = await api("/api/keyframe?token=" + encodeURIComponent(tok) + "&at=" + start.toFixed(2));
+        if (my !== seekToken) return;
+        start = k.start;
+      }
+      mode = "compat"; offset = start; autoTried = true;
+      video.controls = false; cbar.hidden = false;
+      compatBtn.setAttribute("aria-pressed", "true");
+      streamUrl = "/t/" + encodeURIComponent(tok) + "/stream.mp4?v=" + plan.v + "&a=" + plan.a + "&h=" + height + "&ai=" + audioIndex + (plan.tag ? "&tag=hvc1" : "") + (start > 0 ? "&start=" + start.toFixed(3) : "");
+      addTrack();
+      video.src = streamUrl;
+      video.play().catch(() => {});
+      describe(); drawExtra(); paintBar();
+    } catch (e) {
+      if (my !== seekToken) return;
+      hidePv();
+      say(e.message + " You can still use Open in VLC or Download.", true);
+    }
+  }
+  function backToDirect() {
+    const t = abs();
+    seekToken++; mode = "direct"; offset = 0; resumeAt = t;
+    video.controls = true; cbar.hidden = true; hidePv();
+    compatBtn.setAttribute("aria-pressed", "false");
+    addTrack();
+    video.src = link.url;
+    video.play().catch(() => {});
+    say(DEFAULT_MSG, false); drawExtra();
+  }
+  function seekTo(t) {
+    t = Math.max(0, total ? Math.min(t, total - 1) : t);
+    if (mode !== "compat") { video.currentTime = t; return; }
+    const rel = t - offset, b = video.buffered;
+    for (let i = 0; i < b.length; i++) if (rel >= b.start(i) && rel <= b.end(i) - 1) { video.currentTime = rel; return; }
+    startCompat(t, "Jumping to " + fmtTime(t) + "…");
+  }
+  video.addEventListener("error", async () => {
+    if (mode === "direct") {
+      if (autoTried) { say("This browser cannot play this file format. Turn on Compatibility mode, or use Open in VLC or Download.", true); return; }
+      autoTried = true;
+      say("This browser cannot play this format directly. Converting on the phone…", false);
+      startCompat(abs() || savedPos(), "Converting on the phone…");
+      return;
+    }
+    hidePv();
+    let reason = "The converted video could not be played in this browser.";
+    try {
+      const r = await fetch(streamUrl, { headers: { Range: "bytes=0-0" } });
+      if (!r.ok) { const j = await r.json().catch(() => null); if (j && j.error) reason = j.error; } else if (r.body) r.body.cancel();
+    } catch (e) { /* keep the general message */ }
+    say(reason + " Try another quality, or use Open in VLC or Download.", true);
+  });
+  // A video can play with no sound when the browser lacks the audio codec (AC3, DTS and so on).
+  const silentBanner = h("div", { class: "banner", hidden: true, style: "margin:0;display:flex;flex-direction:column;gap:10px" }, h("span", null, "No sound? This file may use audio your browser cannot play."),
+    h("button", { class: "btn primary", style: "height:44px", onclick: () => { silentBanner.hidden = true; startCompat(abs(), "Converting the sound on the phone…"); } }, "Turn on Compatibility mode"));
+  silentBanner.style.display = "none";
+  let silentTimer = 0;
+  video.addEventListener("playing", () => {
+    clearTimeout(silentTimer);
+    if (mode !== "direct" || typeof video.webkitAudioDecodedByteCount !== "number") return;
+    silentTimer = setTimeout(() => {
+      if (mode === "direct" && !video.paused && !video.muted && video.currentTime > 2 && video.webkitAudioDecodedByteCount === 0) { silentBanner.hidden = false; silentBanner.style.display = "flex"; }
+    }, 3500);
+  });
+
+  // ----- speed
   const speeds = [0.75, 1, 1.25, 1.5, 2];
   const speedRow = h("div", { class: "chips", role: "group", "aria-label": "Speed" });
-  function drawSpeed() { speedRow.replaceChildren(...speeds.map((v) => h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", "aria-pressed": String(video.playbackRate === v), onclick: () => { video.playbackRate = v; drawSpeed(); } }, v + "×"))); }
+  function drawSpeed() { speedRow.replaceChildren(...speeds.map((v) => h("button", { class: "chip", style: chipStyle, "aria-pressed": String(video.playbackRate === v), onclick: () => { video.playbackRate = v; drawSpeed(); } }, v + "×"))); }
   drawSpeed();
 
-  // subtitle delay (shifts every caption line)
-  let delay = 0, applied = 0;
+  // ----- subtitle delay (shifts every caption line)
   const delayText = h("span", { style: "min-width:64px;text-align:center;font-weight:600" }, "0.0 s");
-  function syncCues() {
-    const diff = Math.round((delay - applied) * 10) / 10;
-    if (!diff) return;
-    const tr = video.textTracks && video.textTracks[0];
-    if (!tr || !tr.cues || !tr.cues.length) return;
-    for (const c of tr.cues) { c.startTime = Math.max(0, c.startTime + diff); c.endTime = Math.max(c.startTime + 0.05, c.endTime + diff); }
-    applied = delay;
-  }
-  if (trackEl) trackEl.addEventListener("load", syncCues);
   function nudge(by) { delay = Math.round((delay + by) * 10) / 10; delayText.textContent = (delay > 0 ? "+" : "") + delay.toFixed(1) + " s"; syncCues(); }
-  const delayRow = trackEl ? h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" },
+  const delayRow = link.sub ? h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" },
     h("span", { class: "label", style: "margin:0 4px 0 0" }, "Subtitle delay"),
-    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", "aria-label": "Earlier", onclick: () => nudge(-0.5) }, "−0.5 s"), delayText,
-    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", "aria-label": "Later", onclick: () => nudge(0.5) }, "+0.5 s")) : null;
+    h("button", { class: "chip", style: chipStyle, "aria-label": "Earlier", onclick: () => nudge(-0.5) }, "−0.5 s"), delayText,
+    h("button", { class: "chip", style: chipStyle, "aria-label": "Later", onclick: () => nudge(0.5) }, "+0.5 s")) : null;
 
-  function skip(by) { video.currentTime = Math.max(0, Math.min((video.duration || 1e9), video.currentTime + by)); floatLabel(stage, (by > 0 ? "+" : "\u2212") + Math.abs(by) + " s", by > 0 ? 1 : -1); }
-  function fullscreen() { const f = video.requestFullscreen || video.webkitRequestFullscreen; if (f) f.call(video); }
+  function skip(by) { seekTo(abs() + by); floatLabel(stage, (by > 0 ? "+" : "\u2212") + Math.abs(by) + " s", by > 0 ? 1 : -1); }
+  function fullscreen() { const el = mode === "compat" ? stage : video; const f = el.requestFullscreen || el.webkitRequestFullscreen; if (f) f.call(el); }
   const tools = h("div", { class: "chips" },
-    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: () => skip(-10) }, "−10 s"),
-    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: () => skip(10) }, "+10 s"),
-    h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: fullscreen }, "Fullscreen"));
+    h("button", { class: "chip", style: chipStyle, onclick: () => skip(-10) }, "−10 s"),
+    h("button", { class: "chip", style: chipStyle, onclick: () => skip(10) }, "+10 s"),
+    h("button", { class: "chip", style: chipStyle, onclick: fullscreen }, "Fullscreen"),
+    compatBtn);
 
-  const abs = location.origin + link.url;
+  const abso = location.origin + link.url;
   const backdrop = h("div", { class: "backdrop", style: "align-items:center;padding:16px" });
-  const stop = () => { savePos(video.currentTime); video.pause(); video.removeAttribute("src"); video.load(); backdrop.remove(); document.removeEventListener("keydown", onKey); };
+  const stop = () => { seekToken++; savePos(abs()); clearTimeout(silentTimer); video.pause(); video.removeAttribute("src"); video.load(); backdrop.remove(); document.removeEventListener("keydown", onKey); };
   const onKey = (e) => {
     if (e.key === "Escape") return stop();
     const tag = e.target && e.target.tagName;
     if (tag === "INPUT" || tag === "BUTTON" || tag === "A") return;
-    if (e.key === " ") { e.preventDefault(); video.paused ? video.play() : video.pause(); }
+    if (e.key === " ") { e.preventDefault(); if (video.paused) video.play().catch(() => {}); else video.pause(); }
     else if (e.key === "ArrowRight") skip(10);
     else if (e.key === "ArrowLeft") skip(-10);
     else if (e.key === "f" || e.key === "F") fullscreen();
     else if (e.key === "m" || e.key === "M") video.muted = !video.muted;
   };
   document.addEventListener("keydown", onKey);
-  const stage = h("div", { style: "position:relative" }, video);
+  const stage = h("div", { class: "stage", style: "position:relative" }, video, pv, cbar);
   const panel = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": "Player", style: "border-radius:28px;border-bottom:1px solid var(--line);max-width:960px" },
-    h("h2", { style: "font-size:18px;overflow-wrap:anywhere" }, title), stage, msg,
-    h("div", null, h("div", { class: "label" }, "Speed"), speedRow), tools, delayRow,
+    h("h2", { style: "font-size:18px;overflow-wrap:anywhere" }, title), stage, msg, silentBanner,
+    h("div", null, h("div", { class: "label" }, "Speed"), speedRow), tools, extra, delayRow,
     h("div", { class: "chips" },
       h("a", { class: "btn", href: link.m3u, download: "play.m3u" }, "Open in VLC"),
-      h("button", { class: "btn", onclick: () => { try { navigator.clipboard.writeText(abs).then(() => toast("Link copied")); } catch (e) { window.prompt("Copy this link", abs); } } }, "Copy link"),
+      h("button", { class: "btn", onclick: () => { try { navigator.clipboard.writeText(abso).then(() => toast("Link copied")); } catch (e) { window.prompt("Copy this link", abso); } } }, "Copy link"),
       h("a", { class: "btn", href: link.url + "?dl=1", download: link.name }, "Download"),
       h("button", { class: "btn primary", onclick: stop }, "Close")));
   backdrop.append(panel);
