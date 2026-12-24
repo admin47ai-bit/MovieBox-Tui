@@ -2274,6 +2274,9 @@ async fn serve_link(
     if req.method != "GET" {
         return write_reply(stream, json_err(405, "Method not allowed")).await;
     }
+    // Movi Player uses this same-origin endpoint as its media source. Keep the
+    // upstream request headers and Range forwarding below: they are required for
+    // protected provider URLs, seeking, and partial-content (206) playback.
     // Subtitles for the browser player (converted to WebVTT).
     if let Some(token) = req
         .path
