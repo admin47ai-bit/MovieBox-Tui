@@ -733,14 +733,14 @@ async function openSheet(d, season, episode) {
       } catch (e) { toast(e.message, true); dl.disabled = false; dl.replaceChildren(icon(I.dl, 16), "Download"); }
     });
     if (S.remote) {
-      const here = h("button", { class: "btn primary", style: "width:100%", disabled: ok ? null : true }, icon(I.play, 16), "Play here");
+      const here = h("button", { class: "btn primary", style: "width:100%", disabled: ok ? null : true }, icon(I.play, 16), "Play");
       here.addEventListener("click", async () => {
         here.disabled = true; busy(here, "Finding link…"); if (slowNote) toast(slowNote);
         try {
           const r = await api("/api/link", { id: st.subject, season: season, episode: episode, release: cur.index, mirror: st.m < 0 ? null : st.m, subtitle: st.sub, provider: prov });
           close();
-          openPlayer(r, title);
-        } catch (e) { toast(e.message, true); here.disabled = false; here.replaceChildren(icon(I.play, 16), "Play here"); }
+          askPlayer(r, title);
+        } catch (e) { toast(e.message, true); here.disabled = false; here.replaceChildren(icon(I.play, 16), "Play"); }
       });
       const save = h("button", { class: "btn", style: "width:100%", disabled: ok ? null : true }, icon(I.dl, 16), "Download to this device");
       save.addEventListener("click", async () => {
@@ -784,6 +784,58 @@ async function openSheet(d, season, episode) {
 }
 
 // ---------- laptop / PC extras ----------
+function navigate(u) { location.href = u; }
+function intentUrl(link, title, pkg) {
+  const u = new URL(link.url, location.origin);
+  let t = "intent://" + u.host + u.pathname + u.search + "#Intent;scheme=" + u.protocol.replace(":", "") + ";action=android.intent.action.VIEW;type=video/*;";
+  if (pkg) t += "package=" + pkg + ";";
+  t += "S.title=" + encodeURIComponent(title) + ";";
+  if (link.sub) t += "S.subtitles_location=" + encodeURIComponent(location.origin + link.sub) + ";";
+  if (pkg) t += "S.browser_fallback_url=" + encodeURIComponent("https://play.google.com/store/apps/details?id=" + pkg) + ";";
+  return t + "end";
+}
+// Asks how to play on a device that is not the phone itself: VLC, another app, or this browser.
+function askPlayer(link, title) {
+  const ua = navigator.userAgent || "";
+  const android = /Android/i.test(ua), ios = /iPhone|iPad|iPod/i.test(ua);
+  const abso = location.origin + link.url;
+  let last = "";
+  try { last = localStorage.getItem("mb-play-choice") || ""; } catch (e) { /* storage unavailable */ }
+  const backdrop = h("div", { class: "backdrop", style: "align-items:center;padding:16px" });
+  const shut = () => { backdrop.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => { if (e.key === "Escape") shut(); };
+  document.addEventListener("keydown", onKey);
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) shut(); });
+  const remember = (k) => { try { localStorage.setItem("mb-play-choice", k); } catch (e) { /* storage unavailable */ } };
+  const copy = () => { try { navigator.clipboard.writeText(abso).then(() => toast("Link copied")); } catch (e) { window.prompt("Copy this link", abso); } };
+  const option = (key, label, hint, run) => h("button", { class: "btn" + (last === key ? " primary" : ""), "data-choice": key, style: "width:100%;height:auto;min-height:60px;flex-direction:column;align-items:flex-start;gap:2px;padding:12px 18px;text-align:left", onclick: () => { remember(key); shut(); run(); } },
+    h("span", { style: "font-weight:700" }, label + (last === key ? " · last used" : "")), h("span", { style: "font-size:12.5px;font-weight:500;opacity:.75" }, hint));
+  const opts = [];
+  if (android) {
+    opts.push(option("vlc", "VLC", "Opens the VLC app. If it is missing you are taken to Google Play.", () => navigate(intentUrl(link, title, "org.videolan.vlc"))));
+    opts.push(option("app", "Another video app", "Pick MX Player or any other player on this phone.", () => navigate(intentUrl(link, title, ""))));
+  } else if (ios) {
+    opts.push(option("vlc", "VLC", "Opens the VLC app for iPhone and iPad.", () => navigate("vlc-x-callback://x-callback-url/stream?url=" + encodeURIComponent(abso))));
+  } else {
+    opts.push(option("vlc", "VLC", "Downloads a small file that opens in VLC. If it does not open, open play.m3u with VLC.", () => {
+      const a = h("a", { href: link.m3u, download: "play.m3u" });
+      document.body.append(a); a.click(); a.remove();
+      toast("Open the downloaded play.m3u with VLC. Or in VLC press Ctrl+N and paste the copied link.");
+      copy();
+    }));
+  }
+  opts.push(option("browser", "In this browser", "Plays here. If a file will not play, Compatibility mode converts it on the phone.", () => openPlayer(link, title)));
+  const panel = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": "Play with", style: "border-radius:28px;border-bottom:1px solid var(--line);max-width:520px" },
+    h("h2", { style: "font-size:18px;overflow-wrap:anywhere" }, "Play with"),
+    h("div", { style: "font-size:13px;color:var(--muted);overflow-wrap:anywhere" }, title),
+    h("div", { style: "display:flex;flex-direction:column;gap:10px" }, opts),
+    h("div", { class: "chips" },
+      h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: copy }, "Copy link"),
+      h("button", { class: "chip", style: "min-width:0;height:40px;padding:0 14px", onclick: shut }, "Cancel")));
+  backdrop.append(panel);
+  document.body.append(backdrop);
+  riseIn(panel);
+}
 function fmtTime(t) { t = Math.max(0, Math.floor(t)); const hh = Math.floor(t / 3600), mm = Math.floor(t % 3600 / 60), ss = t % 60; return (hh ? hh + ":" + String(mm).padStart(2, "0") : mm) + ":" + String(ss).padStart(2, "0"); }
 function openPlayer(link, title) {
   const tok = link.url.split("/")[2] || "";
@@ -964,11 +1016,21 @@ function openPlayer(link, title) {
     h("button", { class: "btn primary", style: "height:44px", onclick: () => { silentBanner.hidden = true; startCompat(abs(), "Converting the sound on the phone…"); } }, "Turn on Compatibility mode"));
   silentBanner.style.display = "none";
   let silentTimer = 0;
+  // movi-player replaces the <video> with its own player and keeps ours as a hidden stand-in whose sound
+  // counter always reads 0. Its own engine plays through Web Audio (nothing to count: -1 means "not
+  // judged"); when it hands over to the browser's plain player, count the sound of that inner video.
+  const audioBytes = () => {
+    const mp = document.querySelector("movi-player");
+    if (!mp) return video.webkitAudioDecodedByteCount;
+    if (!mp.classList.contains("movi-native-video")) return -1;
+    const nv = mp.shadowRoot && mp.shadowRoot.querySelector("video");
+    return nv && typeof nv.webkitAudioDecodedByteCount === "number" ? nv.webkitAudioDecodedByteCount : -1;
+  };
   video.addEventListener("playing", () => {
     clearTimeout(silentTimer);
     if (mode !== "direct" || typeof video.webkitAudioDecodedByteCount !== "number") return;
     silentTimer = setTimeout(() => {
-      if (mode === "direct" && !video.paused && !video.muted && video.currentTime > 2 && video.webkitAudioDecodedByteCount === 0) { silentBanner.hidden = false; silentBanner.style.display = "flex"; }
+      if (mode === "direct" && !video.paused && !video.muted && video.currentTime > 2 && audioBytes() === 0) { silentBanner.hidden = false; silentBanner.style.display = "flex"; }
     }, 3500);
   });
 
