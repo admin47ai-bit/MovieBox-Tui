@@ -1711,10 +1711,6 @@ fn stream_client() -> &'static reqwest::Client {
             .connect_timeout(std::time::Duration::from_secs(15))
             .read_timeout(std::time::Duration::from_secs(60))
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            // Keep connections to the video host open so a seek or resume does not pay for a new one.
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .tcp_nodelay(true)
             .build()
             .unwrap_or_default()
     })
@@ -1758,14 +1754,6 @@ async fn link_create(state: &Arc<ApiState>, req: &Request) -> Reply {
         Ok(r) => r,
         Err((status, message)) => return json_err(status, message),
     };
-    // Warm-up only: the page asks while the person is still choosing, so Play is instant later.
-    if body
-        .get("prefetch")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return json_ok(json!({ "prefetched": true }));
-    }
     if crate::player::is_dash_url(&resolved.url) || !crate::net::is_http_url(&resolved.url) {
         return json_err(
             422,
@@ -1922,8 +1910,6 @@ fn ffmpeg_args(input: &str, o: &ConvertOpts) -> Vec<String> {
         push(&[
             "-c:v",
             "libx264",
-            "-threads",
-            "0",
             "-preset",
             "ultrafast",
             "-tune",
@@ -2454,29 +2440,19 @@ async fn serve_link(
         return stream.shutdown().await;
     }
     use futures::StreamExt;
-    // Read ahead: a separate task keeps pulling from the video host into a buffer (up to about
-    // 8 MB) while this one feeds the player, so a short stall on either side does not interrupt
-    // playback. When the player goes away the channel closes and the download stops.
-    let (tx, mut rx) = tokio::sync::mpsc::channel(READ_AHEAD_CHUNKS);
-    let pump = tokio::spawn(async move {
-        let mut body = upstream.bytes_stream();
-        while let Some(Ok(chunk)) = body.next().await {
-            if tx.send(chunk).await.is_err() {
-                break;
+    let mut body = upstream.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(bytes) => {
+                if stream.write_all(&bytes).await.is_err() {
+                    return Ok(());
+                }
             }
-        }
-    });
-    while let Some(bytes) = rx.recv().await {
-        if stream.write_all(&bytes).await.is_err() {
-            pump.abort();
-            return Ok(());
+            Err(_) => break,
         }
     }
     stream.shutdown().await
 }
-
-/// How many network chunks (usually 16 to 64 KB each) may wait in the read-ahead buffer.
-const READ_AHEAD_CHUNKS: usize = 256;
 
 fn proxy_sub_url(local_url: &str, remote_sub: &str) -> Option<String> {
     let rest = local_url.strip_prefix("http://")?;
