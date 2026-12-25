@@ -288,7 +288,8 @@ html.calm .spin{animation:spin .8s linear infinite!important}
   type="module"
   src="https://cdn.jsdelivr.net/npm/movi-player/dist/element.js"
   data-upgrade="video"
-  data-upgrade-watch>
+  data-upgrade-watch
+  data-upgrade-attrs='{"buffersize":"48"}'>
 </script>
 <script>
 "use strict";
@@ -714,6 +715,11 @@ async function openSheet(d, season, episode) {
     }
     const cur = st.rel[st.r];
     const ok = !!cur && cur.playable;
+    // 4KHDHub links take a while to find, so start looking while the person is still choosing.
+    if (autoMode && ok && st.m === -1) {
+      const k = st.subject + ":" + season + ":" + episode + ":" + cur.index;
+      if (st.pre !== k) { st.pre = k; api("/api/link", { id: st.subject, season: season, episode: episode, release: cur.index, mirror: null, provider: prov, prefetch: true }).catch(() => { /* best effort */ }); }
+    }
     const go = h("button", { class: "btn primary", style: "width:100%", disabled: ok ? null : true }, icon(I.play, 16), "Play");
     go.addEventListener("click", async () => {
       go.disabled = true; busy(go, "Finding link…"); if (slowNote) toast(slowNote);
