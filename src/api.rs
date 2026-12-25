@@ -2271,12 +2271,13 @@ async fn serve_link(
     state: &Arc<ApiState>,
     req: &Request,
 ) -> std::io::Result<()> {
-    if req.method != "GET" {
+    // HEAD is only meaningful for the video itself: some browser players (movi-player) ask for the
+    // file size this way before they start, and give up when they are refused.
+    let is_head =
+        req.method == "HEAD" && req.path.starts_with("/s/") && !req.path.ends_with("/play.m3u");
+    if req.method != "GET" && !is_head {
         return write_reply(stream, json_err(405, "Method not allowed")).await;
     }
-    // Movi Player uses this same-origin endpoint as its media source. Keep the
-    // upstream request headers and Range forwarding below: they are required for
-    // protected provider URLs, seeking, and partial-content (206) playback.
     // Subtitles for the browser player (converted to WebVTT).
     if let Some(token) = req
         .path
@@ -2348,6 +2349,9 @@ async fn serve_link(
     }
     if let Some(range) = &req.range {
         request = request.header("Range", range.as_str());
+    } else if is_head {
+        // Ask for one byte: the answer carries the full size and works on servers that refuse HEAD.
+        request = request.header("Range", "bytes=0-0");
     }
     let upstream = match request.send().await {
         Ok(r) => r,
@@ -2380,15 +2384,38 @@ async fn serve_link(
             .map(str::to_string)
     };
     let content_type = video_type(&link, header("content-type").as_deref());
+    let (status, head_len) = if is_head && req.range.is_none() {
+        // Report the whole file (status 200, full length), as a real HEAD would.
+        let total = header("content-range")
+            .and_then(|r| {
+                r.rsplit('/')
+                    .next()
+                    .and_then(|t| t.trim().parse::<u64>().ok())
+            })
+            .or_else(|| {
+                (status == 200)
+                    .then(|| header("content-length").and_then(|l| l.parse::<u64>().ok()))
+                    .flatten()
+            });
+        (200, total)
+    } else {
+        (status, None)
+    };
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         reason_for(status)
     );
-    if let Some(len) = header("content-length") {
-        head.push_str(&format!("Content-Length: {len}\r\n"));
-    }
-    if let Some(range) = header("content-range") {
-        head.push_str(&format!("Content-Range: {range}\r\n"));
+    if is_head && req.range.is_none() {
+        if let Some(len) = head_len {
+            head.push_str(&format!("Content-Length: {len}\r\n"));
+        }
+    } else {
+        if let Some(len) = header("content-length") {
+            head.push_str(&format!("Content-Length: {len}\r\n"));
+        }
+        if let Some(range) = header("content-range") {
+            head.push_str(&format!("Content-Range: {range}\r\n"));
+        }
     }
     if req.query.get("dl").is_some_and(|v| v == "1") {
         let ascii: String = link
@@ -2409,6 +2436,9 @@ async fn serve_link(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
+    if is_head {
+        return stream.shutdown().await;
+    }
     use futures::StreamExt;
     let mut body = upstream.bytes_stream();
     while let Some(chunk) = body.next().await {
@@ -2718,6 +2748,26 @@ mod tests {
             text.contains(&format!("http://{host}/s/tok123/My%20Film%2Emkv")),
             "{text}"
         );
+
+        // HEAD (browser players ask for the size first): 200, the full length, no body.
+        let out = raw_get(
+            port,
+            &format!("HEAD /s/tok123/My%20Film.mkv HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&out[..split]).to_string();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Length: 100000"), "{head}");
+        assert!(head.contains("Accept-Ranges: bytes"), "{head}");
+        assert_eq!(out.len(), split + 4, "HEAD must not send a body");
+        // HEAD is not offered for the playlist file.
+        let out = raw_get(
+            port,
+            &format!("HEAD /s/tok123/play.m3u HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 405"));
 
         // Unknown token -> 404.
         let out = raw_get(
